@@ -1,10 +1,16 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { getExperience, getSteps, getScenes } from '@/lib/firestore';
 import { adminSaveInteraction as saveInteraction } from '@/lib/firebase-admin';
+import { authorizePlayer, DENIALS } from '@/lib/access';
+import { getExperienceBundle } from '@/lib/experience-data';
+import { callLLM, type LLMOptions, type LLMResult } from '@/lib/llm';
+import { limited } from '@/lib/rate-limit';
+import { cleanText, clientIp, DOC_ID_RE, fail, readJson } from '@/lib/request';
 
 // ─── Player Connector Endpoint ────────────────────────────────────────────────
 // POST /api/experiences/[id]/preview
-// Body: { userMessage: string; stepIndex: number; stepId?: string; lang?: 'es' | 'en' }
+// Body: { token?, userMessage, stepIndex, stepId?, lang?, ratingEvaluation? }
+// Called by the player (with its access token) and by the dashboard preview
+// (with an admin session). Each call spends AI money, hence the limits.
 //
 // The product is a walkthrough — the user always advances, regardless of what
 // they answer. The LLM's only job is to produce a SHORT in-character connector
@@ -12,20 +18,56 @@ import { adminSaveInteraction as saveInteraction } from '@/lib/firebase-admin';
 // player displays right after. No gating, no retries, no anticipation of
 // downstream content.
 
-export async function POST(req: NextRequest, { params }: { params: Promise<{ id: string }> }) {
+const MAX_MESSAGE = 500;
+const LLM_OPTS: LLMOptions = { timeoutMs: 12_000, retries: 1 };
+
+// Said when the AI can't answer. Varied, so a whole walk without AI still holds.
+const FALLBACKS = {
+    en: ['Good. Keep going.', 'Noted. Stay with me.', 'I hear you. Onward.', 'Hold that thought.', 'Alright. Look closer.', 'Fair enough. Next.', 'That helps. Keep moving.'],
+    es: ['Bien. Sigamos.', 'Anotado. Quedate conmigo.', 'Te escucho. Adelante.', 'Guardá esa idea.', 'Dale. Mirá con atención.', 'Está bien. Lo que sigue.', 'Eso ayuda. Seguí.'],
+};
+const QUESTION_FALLBACK = { en: "Good question. You'll see.", es: 'Buena pregunta. Ya vas a ver.' };
+
+// Someone paying for a walk must never get stuck because the AI is down.
+async function askNarrator(apiKey: string, prompt: string, message: string, fallback: string): Promise<LLMResult> {
+    if (!apiKey) return { text: fallback, tokens: 0, cost: 0 };
     try {
-        const { id } = await params;
-        const body = await req.json();
-        const { userMessage, stepIndex: rawStepIndex = 0, stepId, lang, ratingEvaluation } = body as {
-            userMessage: string; stepIndex?: number; stepId?: string; lang?: 'es' | 'en'; ratingEvaluation?: boolean;
-        };
+        return await callLLM(apiKey, prompt, message, LLM_OPTS);
+    } catch (err) {
+        console.error('[preview] LLM failed, using fallback:', err);
+        return { text: fallback, tokens: 0, cost: 0 };
+    }
+}
+
+export async function POST(req: NextRequest, { params }: { params: Promise<{ id: string }> }) {
+    const { id } = await params;
+    const body = await readJson(req, 8_192);
+    const userMessage = cleanText(body?.userMessage, MAX_MESSAGE);
+    if (!body || !userMessage || !DOC_ID_RE.test(id)) return fail(400, 'Invalid request');
+
+    try {
+        const auth = await authorizePlayer(req, body.token, id);
+        if (!auth.ok) return fail(DENIALS[auth.denial].status, DENIALS[auth.denial].error, auth.denial);
+
+        const tooMany = await limited(
+            { name: 'ai_ip', key: clientIp(req), max: 40, windowSec: 60 },
+            { name: 'ai_caller', key: auth.callerId, max: 400, windowSec: 86_400, durable: true },
+            { name: 'ai_total', key: 'all', max: 4_000, windowSec: 86_400, durable: true },
+        );
+        if (tooMany) return tooMany;
+
+        const bundle = await getExperienceBundle(id);
+        if (!bundle) return fail(404, 'Experiencia no encontrada');
+        const { experience, steps: rawSteps, scenes } = bundle;
+
+        const lang = body.lang === 'es' ? 'es' : 'en';
+        const stepId = typeof body.stepId === 'string' ? body.stepId : undefined;
+        const rawStepIndex = Number.isInteger(body.stepIndex) ? Math.max(0, body.stepIndex as number) : 0;
+        const apiKey = (experience.llm_api_key ?? '').trim() || process.env.OPENAI_API_KEY || '';
+        if (!apiKey) console.warn('[preview] No API key available (experience nor env)');
 
         // ─── Rating evaluation mode ──────────────────────────────────────────────
-        if (ratingEvaluation) {
-            const experience = await getExperience(id);
-            const apiKey = (experience?.llm_api_key ?? '').trim() || process.env.OPENAI_API_KEY || '';
-            const isOpenAI = apiKey.startsWith('sk-');
-
+        if (body.ratingEvaluation === true) {
             const ratingPrompt = [
                 'You are a sentiment classifier. Classify the following user feedback about an experience into exactly one of: positive, neutral, negative.',
                 '',
@@ -36,11 +78,11 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ id:
                 '- Respond with ONLY one word: positive, neutral, or negative',
             ].join('\n');
 
-            const result = await callLLM(apiKey, isOpenAI, ratingPrompt, userMessage);
+            const result = await askNarrator(apiKey, ratingPrompt, userMessage, 'neutral');
             const word = result.text.trim().toLowerCase();
             const rating = word.includes('positive') ? 'positive' : word.includes('negative') ? 'negative' : 'neutral';
 
-            saveInteraction({
+            await saveInteraction({
                 session_id: `rating-${id}`,
                 experience_id: id,
                 user_message: userMessage,
@@ -53,10 +95,7 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ id:
         }
 
         // ─── Connector mode (single LLM call, always advance) ────────────────────
-        const [experience, rawSteps, scenes] = await Promise.all([getExperience(id), getSteps(id), getScenes(id)]);
-
-        if (!experience) return NextResponse.json({ error: 'Experiencia no encontrada' }, { status: 404 });
-        if (!rawSteps.length) return NextResponse.json({ error: 'La experiencia no tiene pasos' }, { status: 400 });
+        if (!rawSteps.length) return fail(400, 'La experiencia no tiene pasos');
 
         // ─── Sort steps by scene order, then step order within scene ──────────────
         const sceneOrder: Record<string, number> = {};
@@ -84,19 +123,12 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ id:
             return NextResponse.json({ evaluation: 'correct', nextStepIndex: steps.length, completed: true, response: '¡Llegaste al final de la experiencia!' });
         }
 
-        // ─── Detect LLM provider from key prefix ──────────────────────────────────
-        const expKey = (experience.llm_api_key ?? '').trim();
-        const apiKey = expKey || process.env.OPENAI_API_KEY || '';
-        if (!apiKey) console.warn('[preview] No API key available (experience nor env)');
-        const isOpenAI = apiKey.startsWith('sk-');
-        const sessionId = `preview-${id}`;
-
         // ─── Language-aware narrator + step prompt fields ─────────────────────────
-        const narratorPersonality = lang === 'en' && (experience as any).narrator_personality_en
-            ? (experience as any).narrator_personality_en
+        const narratorPersonality = lang === 'en' && experience.narrator_personality_en
+            ? experience.narrator_personality_en
             : experience.narrator_personality;
-        const stepMessage = lang === 'en' && (currentStep as any).message_to_send_en
-            ? (currentStep as any).message_to_send_en
+        const stepMessage = lang === 'en' && currentStep.message_to_send_en
+            ? currentStep.message_to_send_en
             : currentStep.message_to_send;
         const langInstruction = lang === 'en'
             ? 'Respond in English.'
@@ -106,8 +138,8 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ id:
         const isLast = nextIndex >= steps.length;
         const nextStep = !isLast ? steps[nextIndex] : null;
         const nextStepMessage = nextStep
-            ? (lang === 'en' && (nextStep as any).message_to_send_en
-                ? (nextStep as any).message_to_send_en
+            ? (lang === 'en' && nextStep.message_to_send_en
+                ? nextStep.message_to_send_en
                 : nextStep.message_to_send)
             : null;
 
@@ -166,9 +198,10 @@ EJEMPLOS (ilustran el comportamiento ante input raro/adversario — NO copies la
 TAREA: ${task}
 `.trim();
 
-        const result = await callLLM(apiKey, isOpenAI, systemPrompt, userMessage);
-        saveInteraction({
-            session_id: sessionId,
+        const fallback = isQuestion ? QUESTION_FALLBACK[lang] : FALLBACKS[lang][stepIndex % FALLBACKS[lang].length];
+        const result = await askNarrator(apiKey, systemPrompt, userMessage, fallback);
+        await saveInteraction({
+            session_id: `preview-${id}`,
             experience_id: id,
             user_message: userMessage,
             system_response: result.text,
@@ -183,96 +216,17 @@ TAREA: ${task}
             // use these fields — never look up steps[nextStepIndex] on the client, since
             // its global sort can disagree with this one and would attach the wrong media.
             nextStepMedia: nextStep ? {
-                media_type: (nextStep as any).media_type ?? null,
-                media_url: (nextStep as any).media_url ?? null,
-                interrupted_typing: (nextStep as any).interrupted_typing ?? false,
+                media_type: nextStep.media_type ?? null,
+                media_url: nextStep.media_url ?? null,
+                interrupted_typing: nextStep.interrupted_typing ?? false,
             } : null,
             response: result.text,
             completed: isLast,
             isQuestion,
         });
 
-    } catch (err: any) {
+    } catch (err) {
         console.error('[preview]', err);
-        return NextResponse.json({ error: err.message ?? 'Error en preview' }, { status: 500 });
+        return fail(500, 'Something went wrong. Please try again.');
     }
-}
-
-// ─── LLM Response type ────────────────────────────────────────────────────────
-interface LLMResult { text: string; tokens: number; cost: number; }
-
-// ─── LLM Router ───────────────────────────────────────────────────────────────
-async function callLLM(apiKey: string, isOpenAI: boolean, systemPrompt: string, userMessage: string): Promise<LLMResult> {
-    if (!apiKey) {
-        return { text: `[Sin API key configurada] El sistema evaluaría: "${userMessage.slice(0, 60)}"`, tokens: 0, cost: 0 };
-    }
-    return isOpenAI
-        ? callOpenAI(apiKey, systemPrompt, userMessage)
-        : callGemini(apiKey, systemPrompt, userMessage);
-}
-
-// ─── Gemini Call ──────────────────────────────────────────────────────────────
-// Pricing: gemini-2.0-flash — Input $0.10/1M tokens, Output $0.40/1M tokens
-async function callGemini(apiKey: string, systemPrompt: string, userMessage: string): Promise<LLMResult> {
-    const url = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key=${apiKey}`;
-    const body = {
-        system_instruction: { parts: [{ text: systemPrompt }] },
-        contents: [{ role: 'user', parts: [{ text: userMessage }] }],
-        generationConfig: { temperature: 0.75, maxOutputTokens: 350 },
-    };
-
-    const res = await fetch(url, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(body),
-    });
-
-    if (!res.ok) {
-        const errText = await res.text();
-        throw new Error(`Gemini API ${res.status}: ${errText.slice(0, 200)}`);
-    }
-
-    const data = await res.json();
-    const text = data.candidates?.[0]?.content?.parts?.[0]?.text ?? '(sin respuesta del LLM)';
-    const inputTokens: number = data.usageMetadata?.promptTokenCount ?? 0;
-    const outputTokens: number = data.usageMetadata?.candidatesTokenCount ?? 0;
-    const tokens = inputTokens + outputTokens;
-    const cost = (inputTokens * 0.10 + outputTokens * 0.40) / 1_000_000;
-
-    return { text, tokens, cost };
-}
-
-// ─── OpenAI Call ──────────────────────────────────────────────────────────────
-// Pricing: gpt-4o-mini — Input $0.15/1M tokens, Output $0.60/1M tokens
-async function callOpenAI(apiKey: string, systemPrompt: string, userMessage: string): Promise<LLMResult> {
-    const res = await fetch('https://api.openai.com/v1/chat/completions', {
-        method: 'POST',
-        headers: {
-            'Content-Type': 'application/json',
-            'Authorization': `Bearer ${apiKey}`,
-        },
-        body: JSON.stringify({
-            model: 'gpt-4o-mini',
-            messages: [
-                { role: 'system', content: systemPrompt },
-                { role: 'user', content: userMessage },
-            ],
-            temperature: 0.75,
-            max_tokens: 350,
-        }),
-    });
-
-    if (!res.ok) {
-        const errText = await res.text();
-        throw new Error(`OpenAI API ${res.status}: ${errText.slice(0, 200)}`);
-    }
-
-    const data = await res.json();
-    const text = data.choices?.[0]?.message?.content ?? '(sin respuesta del LLM)';
-    const inputTokens: number = data.usage?.prompt_tokens ?? 0;
-    const outputTokens: number = data.usage?.completion_tokens ?? 0;
-    const tokens = inputTokens + outputTokens;
-    const cost = (inputTokens * 0.15 + outputTokens * 0.60) / 1_000_000;
-
-    return { text, tokens, cost };
 }

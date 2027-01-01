@@ -10,18 +10,25 @@ import {
     getExperience, updateExperience, getSteps, createStep, updateStep, deleteStep, reorderSteps,
     getScenes, createScene, updateScene, deleteScene, reorderScenes, ensureScenesExist
 } from '@/lib/firestore';
-import { authFetch } from '@/lib/api';
+import { authFetch, createSharePass } from '@/lib/api';
 import ConfirmModal from '@/components/ConfirmModal';
 import type { Experience, ExperienceFormData, Step, StepFormData, Scene, SceneFormData } from '@/lib/types';
 
 // ─── Share Modal ──────────────────────────────────────────────────────────────
 function ShareModal({ id, name, onClose }: { id: string; name: string; onClose: () => void }) {
     const [copied, setCopied] = useState(false);
-    const url = typeof window !== 'undefined'
-        ? `${window.location.origin}/play/${id}`
-        : `/play/${id}`;
+    const [url, setUrl] = useState('');
+    const [error, setError] = useState('');
+    const requested = useRef(false);
+
+    useEffect(() => {
+        if (requested.current) return;
+        requested.current = true;
+        createSharePass(id).then(setUrl).catch(err => setError(err.message));
+    }, [id]);
 
     const handleCopy = () => {
+        if (!url) return;
         navigator.clipboard.writeText(url);
         setCopied(true);
         setTimeout(() => setCopied(false), 2000);
@@ -63,7 +70,7 @@ function ShareModal({ id, name, onClose }: { id: string; name: string; onClose: 
                 </div>
 
                 <p style={{ fontSize: 13, color: 'var(--text-secondary)', marginBottom: 16, lineHeight: 1.6 }}>
-                    Compartí este link para que cualquier persona pueda vivir la experiencia desde el navegador, sin necesidad de WhatsApp ni cuenta.
+                    Este link abre la experiencia sin pagar, para probarla o mostrarla. Vence en 7 días y sirve para 10 recorridos. Los clientes compran en storyhunt.city.
                 </p>
 
                 {/* Link box */}
@@ -78,7 +85,7 @@ function ShareModal({ id, name, onClose }: { id: string; name: string; onClose: 
                         overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap',
                         fontFamily: 'monospace',
                     }}>
-                        {url}
+                        {error || url || 'Creando el pase...'}
                     </span>
                     <button
                         className="btn btn-ghost btn-sm btn-icon"
@@ -94,12 +101,13 @@ function ShareModal({ id, name, onClose }: { id: string; name: string; onClose: 
                     <button
                         className="btn btn-primary"
                         onClick={handleCopy}
+                        disabled={!url}
                         style={{ flex: 1 }}
                     >
                         {copied ? <><Check size={14} /> Copiado!</> : <><Copy size={14} /> Copiar link</>}
                     </button>
                     <a
-                        href={url}
+                        href={url || undefined}
                         target="_blank"
                         rel="noopener noreferrer"
                         className="btn btn-secondary"

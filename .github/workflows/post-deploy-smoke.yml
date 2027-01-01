@@ -5,7 +5,7 @@ name: Post-deploy smoke
 # Exit code = number of failed checks (0 = clean).
 #
 # Required repo secret:
-#   CRON_SECRET — used to call /api/debug/reconcile against prod.
+#   CRON_SECRET — used to call /api/ops/reconcile against prod.
 #
 # Optional repo variables (set in Settings → Actions → Variables):
 #   ABM_URL  — default https://storyhunt-app.vercel.app
@@ -20,6 +20,10 @@ on:
   workflow_dispatch:
     # Lets you re-run the smoke manually from the Actions tab without pushing.
 
+permissions:
+  contents: read
+  statuses: read
+
 jobs:
   smoke:
     runs-on: ubuntu-latest
@@ -29,16 +33,13 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Wait for Vercel deploy
-        # Poll the Bokun webhook endpoint as canary — returns 401 once the
-        # current build is live. Previous deploys without /api/bokun would
-        # 404, so this signals "the NEW code is serving traffic" (vs. a
-        # dumb sleep that might fire before the deploy propagates). Cap at
-        # 5 minutes so we don't hang on stuck deploys.
+        # Vercel reports the deployment of this commit through the GitHub API.
+        # Cap at 5 minutes so we don't hang on a stuck deploy.
         env:
-          ABM_URL: ${{ vars.ABM_URL || 'https://storyhunt-app.vercel.app' }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           DEADLINE=$(($(date +%s) + 300))
-          until [ "$(curl -s -o /dev/null -w '%{http_code}' -X POST "$ABM_URL/api/bokun/webhook" -H 'Content-Type: application/json' -d '{}')" = "401" ]; do
+          until [ "$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/status" --jq .state)" = "success" ]; do
             if [ $(date +%s) -gt $DEADLINE ]; then
               echo "::warning::Deploy not confirmed after 5 min, running smoke anyway"
               break

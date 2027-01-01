@@ -2,6 +2,7 @@ import { NextResponse } from 'next/server';
 import { getAdminDb } from '@/lib/firebase-admin';
 import { FieldValue } from 'firebase-admin/firestore';
 import { checkCronHealth } from '@/lib/cron-log';
+import { rejectUnlessCron } from '@/lib/cron-auth';
 
 // ─── GET /api/cron/abandon-stale-sessions ──────────────────────────────────
 // Daily cron that flips user_sessions stuck in `in_progress` for >12h to
@@ -11,13 +12,10 @@ import { checkCronHealth } from '@/lib/cron-log';
 // Protected by CRON_SECRET via Authorization header (same as other crons).
 
 const STALE_HOURS = 12;
-const CRON_SECRET = process.env.CRON_SECRET || '';
 
 export async function GET(request: Request) {
-    const authHeader = request.headers.get('authorization');
-    if (CRON_SECRET && authHeader !== `Bearer ${CRON_SECRET}`) {
-        return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
-    }
+    const rejected = rejectUnlessCron(request);
+    if (rejected) return rejected;
 
     const db = getAdminDb();
     const cutoff = new Date(Date.now() - STALE_HOURS * 60 * 60 * 1000).toISOString();

@@ -18,16 +18,16 @@ and what to do when it fails.
 
 **Trigger:** Push to `main` on this repo.
 **Where it runs:** GitHub Actions → `.github/workflows/post-deploy-smoke.yml`
-**Wait time:** 90s for Vercel deploy, then runs the smoke script.
-**What it checks:** 32 assertions across:
+**Wait time:** until Vercel reports the commit as deployed (5 min cap), then runs the smoke script.
+**What it checks:**
 
 - ABM public endpoints (`/api/public/experiences`, `/api/checkout`, `/api/access/verify` with bad token)
-- Lockdown regression guard (`/api/dashboard/funnel`, `/api/campaigns`, `/api/sessions` all 401 to anon)
-- Firestore rules (8 collections must 403, `experiences` must still 200)
-- 6 security headers on `/play/*`
-- 8 web landings (`/secrets`, `/start`, `/privacy`, `/terms`, etc.)
+- `scripts/security-check.mjs`: about 55 attacks that must be refused (playing without paying,
+  reading or writing the database, admin endpoints, webhooks, internal files)
+- Security headers on `/play/*`
+- Web landings (`/secrets`, `/start`, `/privacy`, `/terms`, etc.)
 - DNS auth (SPF apex, DKIM at `resend._domainkey`)
-- `/api/debug/reconcile` reachable with CRON_SECRET
+- `/api/ops/reconcile` reachable with CRON_SECRET
 
 **Required GH secret:** `CRON_SECRET` — set in repo Settings → Secrets and variables → Actions.
 
@@ -99,20 +99,26 @@ Goal: **every past pain becomes a future warning.**
 ## Manual commands cheatsheet
 
 ```bash
-# Full local smoke (32 checks against prod)
+# Only the attacks (against prod)
+node scripts/security-check.mjs
+
+# Full local smoke (against prod)
 bash scripts/post-deploy-smoke.sh
 
 # Smoke against a Vercel preview URL
 ABM_URL=https://abm-git-feature-x.vercel.app bash scripts/post-deploy-smoke.sh
 
-# Check who's in the admin allowlist
-node scripts/check-admins.js
+# Check who can use the dashboard
+node scripts/check-admins.mjs
 
-# Add an admin
-node scripts/add-admin.js someone@example.com
+# Add an admin (normal way: dashboard → Usuarios)
+node scripts/add-admin.mjs someone@example.com
+
+# Restore data from a daily backup (read the instructions in the file)
+node scripts/restore-backup.mjs
 
 # Reconcile sales vs sessions (last 14d)
-curl "https://storyhunt-app.vercel.app/api/debug/reconcile?secret=$CRON_SECRET&days=14" | jq
+curl -H "Authorization: Bearer $CRON_SECRET" "https://storyhunt-app.vercel.app/api/ops/reconcile?days=14" | jq
 
 # Deploy firestore.rules from local file
 node scripts/deploy-firestore-rules.js

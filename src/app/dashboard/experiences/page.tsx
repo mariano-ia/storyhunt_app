@@ -3,6 +3,7 @@ import { useEffect, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import { Plus, Edit2, Trash2, BarChart2, Zap, Search, CheckCircle, XCircle, DollarSign, Play, Share2, Check } from 'lucide-react';
 import { getExperiences, deleteExperience, getCostByExperience } from '@/lib/firestore';
+import { createSharePass } from '@/lib/api';
 import ConfirmModal from '@/components/ConfirmModal';
 import type { Experience } from '@/lib/types';
 
@@ -16,9 +17,13 @@ export default function ExperiencesPage() {
     const [deleting, setDeleting] = useState(false);
     const [copiedId, setCopiedId] = useState<string | null>(null);
 
-    const handleShare = (expId: string) => {
-        const url = `${window.location.origin}/play/${expId}`;
-        navigator.clipboard.writeText(url);
+    const handleShare = async (expId: string) => {
+        try {
+            await navigator.clipboard.writeText(await createSharePass(expId));
+        } catch (err) {
+            alert(err instanceof Error ? err.message : 'No se pudo copiar el link.');
+            return;
+        }
         setCopiedId(expId);
         setTimeout(() => setCopiedId(null), 2000);
     };

@@ -2,6 +2,7 @@
 
 import { useEffect, useState } from 'react';
 import { DollarSign, TrendingUp, MousePointerClick, Eye, Users, RefreshCw, ChevronDown, ChevronUp } from 'lucide-react';
+import { authFetch } from '@/lib/api';
 
 type Ad = {
   name: string;
@@ -250,7 +251,7 @@ export default function CampaignsPage() {
   const fetchData = async () => {
     setLoading(true);
     try {
-      const res = await fetch('/api/campaigns');
+      const res = await authFetch('/api/campaigns');
       if (!res.ok) throw new Error('Failed to fetch');
       const json = await res.json();
       setData(json);

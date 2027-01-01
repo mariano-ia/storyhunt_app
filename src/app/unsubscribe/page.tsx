@@ -1,26 +1,27 @@
 'use client';
 
-import { useEffect, useState, Suspense } from 'react';
+import { useState, Suspense } from 'react';
 import { useSearchParams } from 'next/navigation';
 
 function UnsubscribeInner() {
     const searchParams = useSearchParams();
     const email = searchParams.get('email') || '';
-    const [status, setStatus] = useState<'loading' | 'ok' | 'error'>('loading');
+    const [status, setStatus] = useState<'confirm' | 'sending' | 'ok' | 'error'>(email ? 'confirm' : 'error');
 
-    useEffect(() => {
-        if (!email) {
+    // Asks before acting: mail scanners open every link in an email.
+    const confirm = async () => {
+        setStatus('sending');
+        try {
+            const res = await fetch('/api/unsubscribe', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ email }),
+            });
+            setStatus(res.ok ? 'ok' : 'error');
+        } catch {
             setStatus('error');
-            return;
         }
-        fetch('/api/unsubscribe', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ email }),
-        })
-            .then(r => r.ok ? setStatus('ok') : setStatus('error'))
-            .catch(() => setStatus('error'));
-    }, [email]);
+    };
 
     return (
         <div style={{
@@ -37,17 +38,28 @@ function UnsubscribeInner() {
                 <div style={{ fontSize: 11, color: '#00d2ff', letterSpacing: '0.15em', marginBottom: 12 }}>
                     UNSUBSCRIBE
                 </div>
-                {status === 'loading' && (
+                {(status === 'confirm' || status === 'sending') && (
                     <>
-                        <h1 style={{ fontSize: 22, margin: '0 0 12px' }}>Processing...</h1>
-                        <p style={{ color: '#94A3B8', lineHeight: 1.6 }}>One second.</p>
+                        <h1 style={{ fontSize: 22, margin: '0 0 12px' }}>Stop our emails?</h1>
+                        <p style={{ color: '#94A3B8', lineHeight: 1.6, margin: '0 0 24px' }}>
+                            We&apos;ll stop writing to <strong style={{ color: '#fff' }}>{email}</strong>.
+                        </p>
+                        <button
+                            onClick={confirm}
+                            disabled={status === 'sending'}
+                            style={{
+                                padding: '14px 28px', background: '#ff0033', color: '#fff', border: 'none',
+                                borderRadius: 8, fontFamily: 'inherit', fontSize: 14, fontWeight: 700,
+                                cursor: status === 'sending' ? 'wait' : 'pointer',
+                            }}
+                        >{status === 'sending' ? 'One second...' : 'Yes, unsubscribe me'}</button>
                     </>
                 )}
                 {status === 'ok' && (
                     <>
-                        <h1 style={{ fontSize: 22, margin: '0 0 12px' }}>You're unsubscribed.</h1>
+                        <h1 style={{ fontSize: 22, margin: '0 0 12px' }}>You&apos;re unsubscribed.</h1>
                         <p style={{ color: '#94A3B8', lineHeight: 1.6 }}>
-                            {email ? <>We won't email <strong style={{ color: '#fff' }}>{email}</strong> with anything else.</> : "We won't email you again."}
+                            We won&apos;t email <strong style={{ color: '#fff' }}>{email}</strong> again. If you bought a hunt, your access link keeps working.
                         </p>
                         <p style={{ color: '#666', lineHeight: 1.6, fontSize: 13, marginTop: 24 }}>
                             Changed your mind? Reply to any past email or write to{' '}
@@ -63,7 +75,7 @@ function UnsubscribeInner() {
                             <a href="mailto:hello@storyhunt.city?subject=unsubscribe" style={{ color: '#00d2ff' }}>
                                 hello@storyhunt.city
                             </a>{' '}
-                            and we'll remove you manually.
+                            and we&apos;ll remove you manually.
                         </p>
                     </>
                 )}

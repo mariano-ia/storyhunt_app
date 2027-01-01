@@ -1,70 +1,61 @@
 import { NextResponse } from 'next/server';
-import { getExperiences } from '@/lib/firestore';
 import { getAdminDb } from '@/lib/firebase-admin';
-import type { Sale } from '@/lib/types';
+import { listExperiences } from '@/lib/experience-data';
 
 // ─── GET /api/public/experiences ─────────────────────────────────────────────
-// Returns published and coming_soon experiences with web info only.
-// No auth required — consumed by StoryHuntWeb to render cards.
-// Order: published first (sorted by sales count desc), then coming_soon.
+// Published and coming_soon experiences, web info only (never the story).
+// No auth — consumed by StoryHuntWeb to render the cards.
+// Order: published first (best sellers first), then coming_soon.
+// Cached, so a change in the dashboard takes a couple of minutes to show up.
 
-async function fetchSales(): Promise<Sale[]> {
+const TTL_MS = 60_000;
+let cache: { at: number; data: unknown[] } | null = null;
+
+async function countSales(experienceId: string): Promise<number> {
     try {
-        const snap = await getAdminDb().collection('sales').get();
-        return snap.docs.map(d => ({ id: d.id, ...d.data() } as Sale));
+        const snap = await getAdminDb().collection('sales').where('experience_id', '==', experienceId).count().get();
+        return snap.data().count;
     } catch (err) {
-        console.error('[public/experiences] sales read failed', err);
-        return [];
+        console.error('[public/experiences] sales count failed', err);
+        return 0;
     }
 }
 
-export async function GET() {
-    try {
-        const [all, sales] = await Promise.all([
-            getExperiences(),
-            fetchSales(),
-        ]);
+async function load() {
+    const visible = (await listExperiences()).filter(e => e.status === 'published' || e.status === 'coming_soon');
+    const sales = await Promise.all(visible.map(e => (e.status === 'published' ? countSales(e.id) : -1)));
 
-        // Count sales per experience
-        const salesCount: Record<string, number> = {};
-        for (const sale of sales) {
-            salesCount[sale.experience_id] = (salesCount[sale.experience_id] || 0) + 1;
-        }
-
-        const publicExperiences = all
-            .filter(exp => exp.status === 'published' || exp.status === 'coming_soon')
-            .map(exp => ({
+    return visible
+        .map((exp, i) => ({
+            sold: sales[i],
+            card: {
                 id: exp.id,
                 name: exp.name,
                 slug: exp.slug,
                 status: exp.status,
-                web_tagline: (exp as any).web_tagline || '',
-                web_description: (exp as any).web_description || exp.description,
-                web_image: (exp as any).web_image || '',
-                price: (exp as any).price || 0,
-                distance: (exp as any).distance || '',
-                duration: (exp as any).duration || '',
-                difficulty: (exp as any).difficulty || '',
-                location: (exp as any).location || '',
-                starting_point: (exp as any).starting_point || '',
+                web_tagline: exp.web_tagline || '',
+                web_description: exp.web_description || exp.description,
+                web_image: exp.web_image || '',
+                price: exp.price || 0,
+                distance: exp.distance || '',
+                duration: exp.duration || '',
+                difficulty: exp.difficulty || '',
+                location: exp.location || '',
+                starting_point: exp.starting_point || '',
                 narrator_avatar: exp.narrator_avatar || '',
-            }))
-            .sort((a, b) => {
-                // Published first, coming_soon last
-                if (a.status !== b.status) {
-                    return a.status === 'published' ? -1 : 1;
-                }
-                // Within published, most sales first
-                if (a.status === 'published') {
-                    return (salesCount[b.id] || 0) - (salesCount[a.id] || 0);
-                }
-                return 0;
-            });
+            },
+        }))
+        .sort((a, b) => b.sold - a.sold)
+        .map(e => e.card);
+}
 
-        return NextResponse.json(publicExperiences, {
+export async function GET() {
+    try {
+        if (!cache || Date.now() - cache.at > TTL_MS) cache = { at: Date.now(), data: await load() };
+        return NextResponse.json(cache.data, {
             headers: {
                 'Access-Control-Allow-Origin': '*',
-                'Cache-Control': 'public, s-maxage=10, stale-while-revalidate=30',
+                'Cache-Control': 'public, s-maxage=120, stale-while-revalidate=600',
             },
         });
     } catch (err) {

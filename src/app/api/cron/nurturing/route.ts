@@ -1,7 +1,9 @@
 import { NextResponse } from 'next/server';
 import { getAdminDb } from '@/lib/firebase-admin';
 import { logCronRun, checkCronHealth } from '@/lib/cron-log';
-import { Resend } from 'resend';
+import { rejectUnlessCron } from '@/lib/cron-auth';
+import { isUnsubscribed } from '@/lib/contacts';
+import { sendEmail } from '@/lib/mailer';
 import {
     mysteryTeaserEmail,
     socialProofEmail,
@@ -9,8 +11,6 @@ import {
     lastCallEmail,
 } from '@/lib/email-templates';
 
-const resend = process.env.RESEND_API_KEY ? new Resend(process.env.RESEND_API_KEY) : null;
-const CRON_SECRET = process.env.CRON_SECRET || '';
 const COUPON_CODE = 'THANKYOU40';
 
 // ─── GET /api/cron/nurturing ────────────────────────────────────────────────
@@ -18,12 +18,10 @@ const COUPON_CODE = 'THANKYOU40';
 // and E7 (last call coupon) nurturing emails.
 
 export async function GET(request: Request) {
-    const authHeader = request.headers.get('authorization');
-    if (CRON_SECRET && authHeader !== `Bearer ${CRON_SECRET}`) {
-        return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
-    }
+    const rejected = rejectUnlessCron(request);
+    if (rejected) return rejected;
 
-    if (!resend) {
+    if (!process.env.RESEND_API_KEY) {
         return NextResponse.json({ error: 'RESEND_API_KEY not configured' }, { status: 500 });
     }
 
@@ -85,24 +83,11 @@ async function processE2Teaser(
         const isEn = (data.lang || 'en') === 'en';
         const { subject, html } = mysteryTeaserEmail(isEn);
 
-        try {
-            await resend!.emails.send({
-                from: 'StoryHunt <hello@storyhunt.city>',
-                replyTo: 'hello@storyhunt.city',
-                to: data.email,
-                headers: {
-                    'List-Unsubscribe': `<mailto:hello@storyhunt.city?subject=unsubscribe>, <https://storyhunt.city/unsubscribe?email=${encodeURIComponent(data.email)}>`,
-                    'List-Unsubscribe-Post': 'List-Unsubscribe=One-Click',
-                },
-                subject,
-                html,
-            });
+        if (await sendEmail({ to: data.email, subject, html })) {
             await doc.ref.update({ teaser_sent: true, teaser_sent_at: now.toISOString() });
             results.e2_teaser.sent++;
-            console.log(`[nurturing/E2] Teaser sent to ${data.email}`);
-        } catch (err) {
+        } else {
             results.e2_teaser.failed++;
-            console.error(`[nurturing/E2] Failed for ${data.email}:`, err);
         }
     }
 }
@@ -158,24 +143,11 @@ async function processE3SocialProof(
         const isEn = (data.lang || 'en') === 'en';
         const { subject, html } = socialProofEmail(hunterCount, satisfactionPct, isEn);
 
-        try {
-            await resend!.emails.send({
-                from: 'StoryHunt <hello@storyhunt.city>',
-                replyTo: 'hello@storyhunt.city',
-                to: data.email,
-                headers: {
-                    'List-Unsubscribe': `<mailto:hello@storyhunt.city?subject=unsubscribe>, <https://storyhunt.city/unsubscribe?email=${encodeURIComponent(data.email)}>`,
-                    'List-Unsubscribe-Post': 'List-Unsubscribe=One-Click',
-                },
-                subject,
-                html,
-            });
+        if (await sendEmail({ to: data.email, subject, html })) {
             await doc.ref.update({ social_proof_sent: true, social_proof_sent_at: now.toISOString() });
             results.e3_social_proof.sent++;
-            console.log(`[nurturing/E3] Social proof sent to ${data.email}`);
-        } catch (err) {
+        } else {
             results.e3_social_proof.failed++;
-            console.error(`[nurturing/E3] Failed for ${data.email}:`, err);
         }
     }
 }
@@ -223,24 +195,11 @@ async function processE5MissionPending(
         const isEn = (data.lang || 'en') === 'en';
         const { subject, html } = missionPendingEmail(experienceName, playUrl, daysLeft, isEn);
 
-        try {
-            await resend!.emails.send({
-                from: 'StoryHunt <hello@storyhunt.city>',
-                replyTo: 'hello@storyhunt.city',
-                to: data.email,
-                headers: {
-                    'List-Unsubscribe': `<mailto:hello@storyhunt.city?subject=unsubscribe>, <https://storyhunt.city/unsubscribe?email=${encodeURIComponent(data.email)}>`,
-                    'List-Unsubscribe-Post': 'List-Unsubscribe=One-Click',
-                },
-                subject,
-                html,
-            });
+        if (await sendEmail({ to: data.email, subject, html })) {
             await doc.ref.update({ reminder_sent: true, reminder_sent_at: now.toISOString() });
             results.e5_mission_pending.sent++;
-            console.log(`[nurturing/E5] Mission pending sent to ${data.email}`);
-        } catch (err) {
+        } else {
             results.e5_mission_pending.failed++;
-            console.error(`[nurturing/E5] Failed for ${data.email}:`, err);
         }
     }
 }
@@ -269,6 +228,7 @@ async function processE7LastCall(
         // Must not have sent last call already
         if (data.last_call_sent) continue;
         if (!data.email) continue;
+        if (await isUnsubscribed(data.email)) continue;
 
         // Check if this person made a NEW purchase after the review email
         const newSales = await db.collection('sales')
@@ -285,24 +245,11 @@ async function processE7LastCall(
         const isEn = (data.lang || 'en') === 'en';
         const { subject, html } = lastCallEmail(COUPON_CODE, isEn);
 
-        try {
-            await resend!.emails.send({
-                from: 'StoryHunt <hello@storyhunt.city>',
-                replyTo: 'hello@storyhunt.city',
-                to: data.email,
-                headers: {
-                    'List-Unsubscribe': `<mailto:hello@storyhunt.city?subject=unsubscribe>, <https://storyhunt.city/unsubscribe?email=${encodeURIComponent(data.email)}>`,
-                    'List-Unsubscribe-Post': 'List-Unsubscribe=One-Click',
-                },
-                subject,
-                html,
-            });
+        if (await sendEmail({ to: data.email, subject, html })) {
             await doc.ref.update({ last_call_sent: true, last_call_sent_at: now.toISOString() });
             results.e7_last_call.sent++;
-            console.log(`[nurturing/E7] Last call sent to ${data.email}`);
-        } catch (err) {
+        } else {
             results.e7_last_call.failed++;
-            console.error(`[nurturing/E7] Failed for ${data.email}:`, err);
         }
     }
 }

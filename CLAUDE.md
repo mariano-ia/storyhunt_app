@@ -56,10 +56,10 @@ Experiences (OTA distribution fields):
     review_links.tripadvisor presence drives E6 template choice (TA-mode vs cupón-only).
 
 stripe_events (dedup log — added 2026-05-18):
-  - Doc id = Stripe event.id. .create() throws on duplicate → idempotent webhook.
+  - Doc id = Stripe event.id. Se escribe DESPUÉS de procesar; la idempotencia real está en provisionAccess().
 
 bokun_events (dedup log — added 2026-05-20):
-  - Doc id = `<eventType>:<bookingId>`. .create() throws on duplicate.
+  - Doc id = `<eventType>:<bookingId>`. Se escribe después de procesar.
   - Mirror of stripe_events for Bokun OTA distribution.
 
 cron_runs (cron execution log — added 2026-05-18):
@@ -127,11 +127,14 @@ Step features:
                                       ago-2026 (0 reservas ever). Código queda como referencia.
                                       Canal OTA actual: Viator supplier directo (ver
                                       AI-STARTUP-DECISION.md + marketing-review/viator-submission-midtown.md)
-/api/access/verify                  → Verifica access token (fallback si webhook falla)
-/api/nyc-check                      → Clasifica reply del Step 0 NYC gate (yes/no/unclear)
-                                       usando gpt-4o-mini JSON mode (~$0.0001/call)
-/api/sessions/find                  → Devuelve sesión in_progress de (email, experiencia)
-                                       para resume; sin orderBy (sin índice compuesto)
+/api/play/[id]/start                → ÚNICA puerta a la historia: valida el token en el servidor,
+                                       crea o retoma la sesión y devuelve pasos + escenas.
+                                       Con {preview:true} exige sesión de admin (editor).
+/api/access/verify                  → Verifica access token (fallback si webhook falla). Solo lectura.
+/api/access/issue                   → Admin: pase de prueba (7 días, 10 usos) para compartir
+/api/sessions/update                → Progreso del player (exige el token dueño de la sesión)
+/api/ops/reconcile                  → Ventas vs. accesos vs. sesiones, sin PII (Bearer CRON_SECRET)
+/api/cron/security-watch            → ÚNICO cron activo: aviso de cambios + backup diario
 /api/contacts                       → Recibe formulario web (JSON y form-urlencoded) + envía welcome email
 /api/cron/publish-instagram         → Vercel Cron: publica posts pendientes en Instagram
 /api/cron/post-experience-email     → Vercel Cron: envía review email + cupón 24h post-experiencia
@@ -155,7 +158,8 @@ Step features:
 - **E7 Last Call** (+14 days post-review): final coupon reminder, then silence
 - Max 7 emails per person. Purchase at any point skips pre-purchase nurturing.
 - Templates in `src/lib/email-templates.ts`
-- Env vars: RESEND_API_KEY, NOTIFICATION_EMAIL
+- Todo email sale por `lib/mailer.ts` (reintentos + headers de baja).
+- Env vars: RESEND_API_KEY, NOTIFICATION_EMAIL (opcional: sin ella los avisos van a los admins activos)
 
 ### Publish Pipeline (/api/experiences/publish)
 ```
@@ -167,20 +171,18 @@ Step features:
 - Sets both `status: 'published'` and `mode: 'production'`
 
 ### Paywall (play routes)
-- /play/[id] checks if experience has `price > 0` (/[slug] redirects here)
-- If paid, requires `?token=SH-XXXXX` query param with valid access token
-- Token verified via /api/access/verify
-- Test mode (`mode === 'test'`) bypasses paywall
-- Free experiences (price === 0 or no price) work without token
+- /play/[id] requires `?token=SH-…` (/[slug] redirects here)
+- The check happens on the server, in /api/play/[id]/start: without a valid token the
+  steps never leave the database. The browser does not read Firestore.
+- There is no bypass: test experiences and admins use a pass (/api/access/issue, the
+  "Compartir" button) or the editor preview (admin session).
 
 ### NYC presence gate (synthetic Step 0)
 - Every experience opens with a chat question "Are you in NYC right now?"
   injected by the player BEFORE the experience's real step 1 runs.
 - Lives in code (`src/app/play/[id]/page.tsx`), not Firestore — no per-experience config.
-- Free-text classified by `/api/nyc-check` (OpenAI gpt-4o-mini, JSON mode).
-- 'yes' → enters experience. 'no' → confirm with buttons → closing card +
-  session marked `status: 'awaiting_arrival'`. 'unclear' → button confirm
-  using the experience's `starting_point` for a stronger filter.
+- Two buttons. 'yes' → enters the experience and starts the 30-day clock (`activated_at`).
+  'no' → closing card + session marked `status: 'awaiting_arrival'`; the clock does NOT start.
 - Resume skip: if session already has `in_nyc: 'yes'`, gate skipped on reload.
 - Session fields `in_nyc` ('yes'|'no'|'unclear') + `in_nyc_reply` (raw text)
   measure the funnel split.
@@ -189,9 +191,8 @@ Step features:
   direct) ends at /play/[id]. Never reintroduce a parallel player route.
 
 ### Session resume (per-experience)
-- /play/[id] calls /api/sessions/find before apiCreateSession to reuse the
-  user's in_progress row instead of creating a new one. Prevents fake "step 0
-  abandoned" rows from refreshes and stops consuming token uses on reloads.
+- /api/play/[id]/start returns the open session of that token (if any) with its
+  `current_step`, and the player continues from there. Reloading never costs a use.
 - `user_sessions.email` is now populated correctly (was always empty before —
   React closure bug). New flows save email; old rows remain empty.
 
@@ -201,8 +202,9 @@ Step features:
 - Env vars requeridas: OPENAI_API_KEY, FIREBASE_SERVICE_ACCOUNT_KEY, STRIPE_SECRET_KEY, STRIPE_WEBHOOK_SECRET, BOKUN_WEBHOOK_SECRET, RESEND_API_KEY, INSTAGRAM_ACCESS_TOKEN, CRON_SECRET
 
 ### Vercel Crons (vercel.json)
-> **PROYECTO EN PAUSA (2026-09-04).** `vercel.json` tiene `"crons": []` — NINGÚN
-> cron corre en producción. Las rutas siguen existiendo y son re-agregables tal
+> **PROYECTO EN PAUSA (2026-09-04).** El único cron activo en `vercel.json` es
+> `security-watch` (agregado en la revisión de seguridad de 2026-12: no escribe a
+> clientes). Los demás NO corren. Sus rutas siguen existiendo y son re-agregables tal
 > cual están documentadas abajo. Los 4 LaunchAgents locales también están
 > desactivados (ver sección "Automatización local"). No reactivar nada sin que
 > Mariano levante la pausa.
@@ -227,61 +229,30 @@ Step features:
 - Lee social-calendar.json del repo StoryHuntWeb en GitHub
 - Env vars requeridas: INSTAGRAM_ACCESS_TOKEN, CRON_SECRET
 
-### Security model (post-lockdown 2026-05-18)
-- **Firestore rules locked**: `access_tokens`, `admins`, `discount_coupons`,
-  `events`, `stripe_events`, `cron_runs` are server-only (Admin SDK).
-  `sales`, `user_sessions`, `interactions`, `contacts` are auth-read only;
-  client writes denied. Player still reads `experiences` publicly.
-- **Admin allowlist**: `verifyAuth()` rejects any caller not in the `admins`
-  collection. Bootstrap script: `node scripts/add-admin.js <email>`.
-- **Stripe webhook idempotency**: `stripe_events/{event.id}.create()` blocks
-  duplicate processing. Always returns 200 after signature verify.
-- **Tokens**: SH-XXXXXXXX, 40 bits via `crypto.randomBytes`.
-- **`llm_api_key` stripped client-side**: `lib/firestore.ts::stripSensitive()`
-  removes it from `getExperience(s)` returns. Server reads via Admin SDK keep
-  the raw doc.
-- **`KILL_SWITCH_PAYMENTS=true` env** returns 503 on `/api/checkout` without
-  needing a redeploy.
-- **Rules deploy**: `node scripts/deploy-firestore-rules.js` (uses the SA from
-  .env.local + Firebase Rules REST API).
-
-### QA cadence
-- **Post-deploy smoke**: GitHub Action `.github/workflows/post-deploy-smoke.yml`
-  runs `scripts/post-deploy-smoke.sh` 90s after every push to main.
-  32 assertions. Required GH secret: `CRON_SECRET`.
-- **Weekly full audit**: Claude `/storyhunt-qa` skill — runs phases 1-5 (or
-  1-7 with depth (c) for end-to-end). Schedule: Monday 9 AM NYC (aligns with
-  conversion-review cron).
-- See `docs/WEEKLY-QA.md` for the full cadence + manual commands cheatsheet.
-
-### Automatización local (LaunchAgents) — TODOS DESACTIVADOS 2026-09-04
-Los 4 LaunchAgents de StoryHunt están desactivados por la pausa del proyecto,
-con `launchctl unload -w` + `launchctl disable gui/$UID/<label>` (quedan
-marcados `disabled`, no se recargan al login). Los `.plist` siguen en
-`~/Library/LaunchAgents/`.
-
-| Label | Cuándo corría | Qué hacía |
-|---|---|---|
-| `com.storyhunt.conversion-review` | Lun 9 AM | Email CRO semanal a Mariano |
-| `com.storyhunt.marketing-review` | Lun 10 AM | Email plan de contenido semanal |
-| `com.storyhunt.seo-pipeline` | Diario 10 AM | Publicaba SEO + email de notificación |
-| `com.storyhunt.catchup` | Diario 11:20 + login | Publicaba IG/SEO pendientes |
-
-Reactivar (solo si Mariano levanta la pausa):
-```bash
-launchctl enable gui/$UID/com.storyhunt.<label>
-launchctl load -w ~/Library/LaunchAgents/com.storyhunt.<label>.plist
-```
-
-### Local LaunchAgent: conversion-review (carpeta `conversion-review/`) — PAUSADO
-- Lunes 9 AM NYC — pulls 7d PostHog → Anthropic Opus 4.7 → email Resend
-- Análisis CRO autónomo de /start con propuestas data-driven en español
-- Pipeline: pull_metrics.py → analyze.py → send_review.py (orquestado por weekly-review.sh)
-- LaunchAgent: `~/Library/LaunchAgents/com.storyhunt.conversion-review.plist`
-- Wrapper TCC-safe: `~/Library/Scripts/storyhunt/conversion-cron.sh`
-- Trigger manual: `bash conversion-review/weekly-review.sh`
-- Env vars requeridas: ANTHROPIC_API_KEY, POSTHOG_PERSONAL_API_KEY, POSTHOG_PROJECT_ID, POSTHOG_HOST, RESEND_API_KEY
-- state.json + logs gitignored — solo en disco local
+### Security model (reescrito 2026-12, después de la intrusión del 7-8/11/2026)
+Qué pasó: el registro de Firebase Auth estaba abierto y las reglas solo pedían "estar
+logueado". Alguien se creó 14 cuentas y escribió experiencias y cupones. Reglas de oro:
+- **El navegador no lee ni escribe Firestore salvo en el dashboard y como admin.** Todo lo
+  del cliente final pasa por la API (Admin SDK). `firestore.rules` cierra el resto.
+- **Admin = documento `admins/{uid}`** (id = UID de Firebase Auth), con status active o
+  invited. Lo miran `verifyAuth()` y las reglas. Alta y baja: dashboard → Usuarios.
+  Emergencia: `node scripts/add-admin.mjs <email>`; ver quién entra: `scripts/check-admins.mjs`.
+- **Registro cerrado** en Firebase Auth (`disabledUserSignup`). No reabrirlo.
+- **Paywall en el servidor**: `/api/play/[id]/start` + `lib/access.ts`.
+- **Compras idempotentes**: `provisionAccess()` usa ids derivados de la compra dentro de una
+  transacción. Los webhooks responden 500 si algo falla, para que Stripe reintente.
+- **Cupones**: la base es la única fuente de verdad (tope, vencimiento, estado).
+- **Límites** (`lib/rate-limit.ts`) en todo lo público; `durable: true` donde cuesta plata.
+  Además hay una regla de rate limit en el firewall de Vercel.
+- **Cabeceras y CSP** en `next.config.ts`. Si se agrega un servicio externo que corre en el
+  navegador, hay que sumarlo ahí o el navegador lo bloquea.
+- **Sin trackers** en /dashboard, /login y /play (la URL lleva el token): `components/Analytics.tsx`.
+- **Secretos** solo en `Authorization: Bearer`, nunca en la URL. Nada de endpoints de debug.
+- **Vigilancia**: `security-watch` compara productos, cupones, admins y cuentas con el día
+  anterior y avisa por email a los admins activos (o a NOTIFICATION_EMAIL). También guarda un
+  backup diario en Vercel Blob privado (30 días); se restaura con `scripts/restore-backup.mjs`.
+- **Antes y después de cada deploy**: `node scripts/security-check.mjs` intenta los ataques
+  conocidos. Un endpoint nuevo suma ahí su ataque.
 - Repo: github.com/mariano-ia/storyhunt_app
 
 ## Estructura de archivos

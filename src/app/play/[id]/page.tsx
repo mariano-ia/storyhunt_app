@@ -1,46 +1,21 @@
 'use client';
 import { useEffect, useRef, useState } from 'react';
 import { useParams, useSearchParams } from 'next/navigation';
-import { ArrowUp, RotateCcw } from 'lucide-react';
-import { getExperience, getSteps, getScenes } from '@/lib/firestore';
-
-// Session writes go through Admin-SDK-backed API endpoints so they work
-// without client Firestore auth.
-async function apiCreateSession(data: {
-    experience_id: string;
-    email?: string;
-    lang?: 'es' | 'en';
-    total_steps: number;
-    access_token?: string;
-}): Promise<string | null> {
-    try {
-        const res = await fetch('/api/sessions/create', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(data),
-        });
-        if (!res.ok) return null;
-        const json = await res.json() as { id?: string };
-        return json.id || null;
-    } catch {
-        return null;
-    }
-}
-
-async function apiUpdateSession(id: string, updates: Record<string, unknown>): Promise<void> {
-    try {
-        await fetch('/api/sessions/update', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ id, ...updates }),
-        });
-    } catch {
-        /* non-blocking */
-    }
-}
+import { ArrowUp } from 'lucide-react';
+import { authFetch } from '@/lib/api';
 import type { Experience, Step, PreviewMessage, Scene } from '@/lib/types';
 
 import { renderMessage } from '@/lib/renderMessage';
+
+// What /api/play/[id]/start returns. The story arrives only after the server
+// checked the access token: nothing here reads the database directly.
+type PlayerExperience = Pick<Experience, 'id' | 'name' | 'mode' | 'narrator_avatar' | 'starting_point'>;
+interface StartResponse {
+    experience: PlayerExperience;
+    steps: Step[];
+    scenes: Scene[];
+    session: { id: string; in_nyc: 'yes' | 'no' | 'unclear' | null; current_step: number } | null;
+}
 
 // ─── Chat Bubble ──────────────────────────────────────────────────────────────
 function ChatMedia({ type, url }: { type: 'image' | 'video' | 'audio'; url: string }) {
@@ -142,7 +117,9 @@ export default function PlayPage() {
     // Tokens issued in Spanish override this via ?lang=es in the email link.
     const lang = langParam || 'en';
     const tokenParam = searchParams.get('token');
-    const [experience, setExperience] = useState<Experience | null>(null);
+    // Editor preview (iframe in the dashboard). The server requires an admin session.
+    const isPreview = searchParams.get('preview') === '1';
+    const [experience, setExperience] = useState<PlayerExperience | null>(null);
     const [steps, setSteps] = useState<Step[]>([]);
     const [scenes, setScenes] = useState<Scene[]>([]);
     const [currentSceneId, setCurrentSceneId] = useState<string | null>(null);
@@ -157,8 +134,7 @@ export default function PlayPage() {
     const stepMsgCountRef = useRef(0);
 
     // Paywall states
-    const [paywallStatus, setPaywallStatus] = useState<'none' | 'checking' | 'blocked' | 'invalid' | 'expired' | 'used'>('none');
-    const [paywallMessage, setPaywallMessage] = useState('');
+    const [paywallStatus, setPaywallStatus] = useState<'none' | 'blocked' | 'invalid' | 'expired' | 'used' | 'refunded'>('none');
 
     // Status states
     const [sending, setSending] = useState(false);
@@ -170,13 +146,11 @@ export default function PlayPage() {
     const [sessionId, setSessionId] = useState<string | null>(null);
     const [ratingPhase, setRatingPhase] = useState<'none' | 'asking' | 'done'>('none');
 
-    // Synthetic Step 0 — NYC presence gate. State machine:
-    // 'none'                   → gate inactive (already past, preview, or closed).
-    // 'asking'                 → waiting for user's free-text reply (turn 1).
-    // 'asking_unclear_confirm' → LLM said unclear → show "are you at [starting_point]?" + Yes / Save buttons.
-    // 'asking_no_confirm'      → LLM said no → show "you said no, sure?" + Confirm / I-am-here buttons.
-    // 'rejected'               → user confirmed they're not in NYC; closing card shown.
-    type NycPhase = 'none' | 'asking' | 'asking_unclear_confirm' | 'asking_no_confirm' | 'rejected';
+    // Synthetic Step 0 — NYC presence gate:
+    // 'none'     → gate inactive (already passed, preview, or test mode).
+    // 'asking'   → waiting for the Yes / No buttons.
+    // 'rejected' → they are not in NYC yet; closing card shown.
+    type NycPhase = 'none' | 'asking' | 'rejected';
     const [nycCheckPhase, setNycCheckPhase] = useState<NycPhase>('none');
 
     const chatRef = useRef<HTMLDivElement>(null);
@@ -189,24 +163,42 @@ export default function PlayPage() {
     // so we can save it to the session when the user finally commits.
     const nycLastReplyRef = useRef<string>('');
 
+    // Everything that costs money or touches the session carries the access token.
+    const askServer = (body: Record<string, unknown>) => {
+        const url = `/api/experiences/${id}/preview`;
+        const options = {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ ...body, lang, token: tokenParam }),
+        };
+        return isPreview ? authFetch(url, options) : fetch(url, options);
+    };
+
+    const updateSession = async (updates: Record<string, unknown>) => {
+        if (!sessionIdRef.current) return;
+        try {
+            await fetch('/api/sessions/update', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ id: sessionIdRef.current, token: tokenParam, ...updates }),
+                keepalive: true,
+            });
+        } catch { /* losing a progress update must not interrupt the walk */ }
+    };
+
     // Keep ref in sync with state (so async callbacks can access latest)
     useEffect(() => { sessionIdRef.current = sessionId; }, [sessionId]);
 
     const trackStep = (step: number) => {
-        if (sessionIdRef.current) {
-            apiUpdateSession(sessionIdRef.current, { current_step: step });
-        }
+        updateSession({ current_step: step });
     };
 
     const trackCompletion = (rating?: 'positive' | 'neutral' | 'negative', comment?: string) => {
-        if (sessionIdRef.current) {
-            apiUpdateSession(sessionIdRef.current, {
-                status: 'completed',
-                completed_at: new Date().toISOString(),
-                ...(rating && { rating }),
-                ...(comment && { rating_comment: comment }),
-            });
-        }
+        updateSession({
+            status: 'completed',
+            ...(rating && { rating }),
+            ...(comment && { rating_comment: comment }),
+        });
     };
 
     const handleExperienceComplete = async () => {
@@ -222,10 +214,7 @@ export default function PlayPage() {
         setRatingPhase('asking');
     };
 
-    // ─── Synthetic Step 0 — NYC presence gate handlers ──────────────────────
-    // Two-turn pattern: free-text first, then button confirmation on the
-    // ambiguous ('unclear') or destructive ('no') branches. Yes is reversible,
-    // so it never asks for confirmation.
+    // ─── Synthetic Step 0 — NYC presence gate handlers (Yes / No buttons) ───
 
     // Starts the experience after the user passes the gate.
     const enterExperienceAfterGate = async () => {
@@ -237,95 +226,12 @@ export default function PlayPage() {
 
     // Marks the session as awaiting_arrival and shows the closing card.
     const closeSessionAsAwaiting = () => {
-        if (sessionIdRef.current) {
-            apiUpdateSession(sessionIdRef.current, {
-                in_nyc: 'no',
-                in_nyc_reply: nycLastReplyRef.current,
-                status: 'awaiting_arrival',
-            });
-        }
+        updateSession({
+            in_nyc: 'no',
+            in_nyc_reply: nycLastReplyRef.current,
+            status: 'awaiting_arrival',
+        });
         setNycCheckPhase('rejected');
-    };
-
-    // Turn 1 — free-text reply. LLM classifies. Yes advances immediately,
-    // No moves to confirmation, Unclear moves to starting_point confirmation.
-    const handleNycCheckSend = async () => {
-        if (!input.trim() || sending) return;
-
-        const userText = input.trim();
-        nycLastReplyRef.current = userText;
-        const userMsg: PreviewMessage = { role: 'user', content: userText, timestamp: new Date().toISOString() };
-        setMessages(prev => [...prev, userMsg]);
-        setInput('');
-        setSending(true);
-
-        let classification: 'yes' | 'no' | 'unclear' = 'unclear';
-        let narratorReply = lang === 'en'
-            ? "I didn't catch that."
-            : "No te entendí.";
-
-        try {
-            const res = await fetch('/api/nyc-check', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ userMessage: userText, lang }),
-            });
-            if (res.ok) {
-                const data = await res.json();
-                if (data.in_nyc === 'yes' || data.in_nyc === 'no' || data.in_nyc === 'unclear') {
-                    classification = data.in_nyc;
-                }
-                if (typeof data.narrator_reply === 'string' && data.narrator_reply.trim()) {
-                    narratorReply = data.narrator_reply.trim();
-                }
-            }
-        } catch {
-            // Fail-open as unclear — handled below.
-        }
-
-        await pushMessageWithEffects(
-            { role: 'system', content: narratorReply, timestamp: new Date().toISOString() },
-            { delay_seconds: 1.0 }
-        );
-
-        if (classification === 'yes') {
-            if (sessionIdRef.current) {
-                apiUpdateSession(sessionIdRef.current, { in_nyc: 'yes', in_nyc_reply: userText });
-            }
-            setSending(false);
-            await enterExperienceAfterGate();
-            return;
-        }
-
-        if (classification === 'no') {
-            // Confirmation step — don't lock the session yet.
-            const confirmMsg = lang === 'en'
-                ? "Just to make sure — you're not in NYC right now. Should I save your link for when you get here?"
-                : "Para confirmar — no estás en Nueva York ahora. ¿Te guardo el link para cuando llegues?";
-            await pushMessageWithEffects(
-                { role: 'system', content: confirmMsg, timestamp: new Date().toISOString() },
-                { delay_seconds: 0.8 }
-            );
-            setNycCheckPhase('asking_no_confirm');
-            setSending(false);
-            return;
-        }
-
-        // unclear → escalate to starting_point button confirmation
-        const startingPoint = experience?.starting_point?.trim();
-        const unclearMsg = lang === 'en'
-            ? startingPoint
-                ? `Let me ask another way — are you at ${startingPoint} right now?`
-                : "Let me ask another way — are you in New York right now?"
-            : startingPoint
-                ? `Te pregunto distinto — ¿estás en ${startingPoint} ahora?`
-                : "Te pregunto distinto — ¿estás en Nueva York ahora?";
-        await pushMessageWithEffects(
-            { role: 'system', content: unclearMsg, timestamp: new Date().toISOString() },
-            { delay_seconds: 0.8 }
-        );
-        setNycCheckPhase('asking_unclear_confirm');
-        setSending(false);
     };
 
     // Inline button handlers — Sí/No on the NYC gate.
@@ -340,9 +246,7 @@ export default function PlayPage() {
             { role: 'system', content: reply, timestamp: new Date().toISOString() },
             { delay_seconds: 0.6 }
         );
-        if (sessionIdRef.current) {
-            apiUpdateSession(sessionIdRef.current, { in_nyc: 'yes', in_nyc_reply: label });
-        }
+        updateSession({ in_nyc: 'yes', in_nyc_reply: label });
         setSending(false);
         await enterExperienceAfterGate();
     };
@@ -376,15 +280,7 @@ export default function PlayPage() {
         // Evaluate rating via LLM
         let rating: 'positive' | 'neutral' | 'negative' = 'neutral';
         try {
-            const res = await fetch(`/api/experiences/${id}/preview`, {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({
-                    userMessage: userComment,
-                    ratingEvaluation: true,
-                    lang,
-                }),
-            });
+            const res = await askServer({ userMessage: userComment, ratingEvaluation: true });
             const data = await res.json();
             if (data.rating) rating = data.rating;
         } catch {
@@ -563,8 +459,32 @@ export default function PlayPage() {
         if (initialized.current) return;
         initialized.current = true;
 
-        Promise.all([getExperience(id), getSteps(id), getScenes(id)]).then(async ([exp, stps, scns]) => {
-            if (!exp) { setNotFound(true); setLoading(false); return; }
+        const start = async () => {
+            // Remembers which walk belongs to this phone, to resume it after closing the browser.
+            const storageKey = `storyhunt_session_${id}`;
+            let deviceSessionId: string | null = null;
+            try { deviceSessionId = localStorage.getItem(storageKey); } catch { /* storage blocked */ }
+
+            const url = `/api/play/${id}/start`;
+            const options = {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(isPreview
+                    ? { preview: true }
+                    : { token: tokenParam, lang, session_id: deviceSessionId }),
+            };
+            const res = await (isPreview ? authFetch(url, options) : fetch(url, options));
+
+            if (!res.ok) {
+                const { code } = await res.json().catch(() => ({ code: '' })) as { code?: string };
+                if (code === 'not_found') setNotFound(true);
+                else if (code === 'blocked' || code === 'invalid' || code === 'expired' || code === 'used' || code === 'refunded') setPaywallStatus(code);
+                else setLoadError(true);
+                setLoading(false);
+                return;
+            }
+
+            const { experience: exp, steps: stps, scenes: scns, session } = await res.json() as StartResponse;
             setExperience(exp);
             setSteps(stps);
 
@@ -574,149 +494,22 @@ export default function PlayPage() {
             // Determine starting scene
             const firstSceneId = sortedScenes.length > 0 ? sortedScenes[0].id : null;
             setCurrentSceneId(firstSceneId);
-
-            // Captured from accessToken.email below for use by apiCreateSession.
-            let playerEmail = '';
-
-            // ─── Paywall check: paid experiences require a valid token ─────
-            const isPaid = typeof exp.price === 'number' && exp.price > 0;
-            const isTestMode = exp.mode === 'test';
-            const isPreview = searchParams.get('preview') === '1';
-
-            if (isPaid && !isTestMode && !isPreview) {
-                if (!tokenParam) {
-                    setPaywallStatus('blocked');
-                    setPaywallMessage(lang === 'en'
-                        ? 'This experience needs a ticket — and you need to be in New York City to play. Save the link for when you arrive.'
-                        : 'Esta experiencia necesita un ticket — y tenés que estar en Nueva York para jugarla. Guardá el link para cuando llegues.');
-                    setLoading(false);
-                    return;
-                }
-
-                setPaywallStatus('checking');
-                setLoading(false);
-
-                try {
-                    const res = await fetch('/api/access/verify', {
-                        method: 'POST',
-                        headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify({ token: tokenParam }),
-                    });
-
-                    if (!res.ok) {
-                        const data = await res.json();
-                        if (res.status === 402) {
-                            setPaywallStatus('invalid');
-                            setPaywallMessage('Payment was not completed. Please try again.');
-                        } else {
-                            setPaywallStatus('invalid');
-                            setPaywallMessage(data.error || 'This access link is not valid.');
-                        }
-                        return;
-                    }
-
-                    const { access_token: accessToken } = await res.json();
-
-                    // Verify token belongs to this experience
-                    if (accessToken.experience_id !== id) {
-                        setPaywallStatus('invalid');
-                        setPaywallMessage('This token is not valid for this experience.');
-                        return;
-                    }
-
-                    // Check expiration
-                    if (new Date(accessToken.expires_at) < new Date()) {
-                        setPaywallStatus('expired');
-                        setPaywallMessage('This access link has expired.');
-                        return;
-                    }
-
-                    // Check usage
-                    if (accessToken.times_used >= accessToken.max_uses) {
-                        setPaywallStatus('used');
-                        setPaywallMessage('This access link has already been used the maximum number of times.');
-                        return;
-                    }
-
-                    // Valid — clear paywall and capture buyer email for session tracking
-                    setPaywallStatus('none');
-                    if (accessToken.email) {
-                        playerEmail = accessToken.email;
-                    } else {
-                        // Edge case observed 2026-05-12: token returned without email
-                        // (suspected stale post-purchase cache). Refetch once before
-                        // creating an orphan session.
-                        console.warn(`[paywall] token ${accessToken.token} returned with empty email — refetching`);
-                        try {
-                            const r2 = await fetch('/api/access/verify', {
-                                method: 'POST',
-                                headers: { 'Content-Type': 'application/json' },
-                                body: JSON.stringify({ token: tokenParam, skip_activation: true }),
-                            });
-                            if (r2.ok) {
-                                const { access_token: at2 } = await r2.json();
-                                if (at2?.email) playerEmail = at2.email;
-                            }
-                        } catch { /* ignore */ }
-                    }
-
-                    // Increment usage now (skips if resuming an in_progress session).
-                    // Done here — not on /play/t — so email scanner pre-fetches don't consume uses.
-                    fetch('/api/access/use', {
-                        method: 'POST',
-                        headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify({ id: accessToken.id, experience_id: accessToken.experience_id }),
-                    }).catch(() => { /* non-blocking */ });
-                } catch {
-                    setPaywallStatus('invalid');
-                    setPaywallMessage('An error occurred while verifying your access. Please reload the page.');
-                    return;
-                }
-            }
-            // ─── End paywall check ────────────────────────────────────────
-
             setLoading(false);
 
-            // Create or resume session (skip for previews).
-            // Resume: if an in_progress session exists for this email + experience,
-            // reuse it instead of creating a new row. Prevents fake "step 0 abandons"
-            // from page reloads and stops over-counting in metrics.
-            let resumedInNyc: 'yes' | 'no' | 'unclear' | undefined;
-            if (!isPreview && stps.length > 0) {
-                let sid: string | null = null;
-                if (playerEmail || tokenParam) {
-                    try {
-                        const findRes = await fetch('/api/sessions/find', {
-                            method: 'POST',
-                            headers: { 'Content-Type': 'application/json' },
-                            body: JSON.stringify({ experience_id: id, email: playerEmail, access_token: tokenParam }),
-                        });
-                        if (findRes.ok) {
-                            const { session } = await findRes.json();
-                            if (session?.id) {
-                                sid = session.id;
-                                resumedInNyc = session.in_nyc;
-                            }
-                        }
-                    } catch { /* fall through to create */ }
-                }
-                if (!sid) {
-                    sid = await apiCreateSession({
-                        experience_id: id,
-                        email: playerEmail,
-                        lang,
-                        total_steps: stps.length,
-                        access_token: tokenParam || undefined,
-                    });
-                }
-                if (sid) setSessionId(sid);
+            if (session) {
+                sessionIdRef.current = session.id;
+                setSessionId(session.id);
+                try { localStorage.setItem(storageKey, session.id); } catch { /* storage blocked */ }
             }
 
             if (stps.length > 0) {
-                const fromIdx = fromStepParam ? parseInt(fromStepParam, 10) : null;
+                // The editor chooses where to start; a customer continues where they left off.
+                const passedNycGate = session?.in_nyc === 'yes';
+                const fromIdx = isPreview
+                    ? (fromStepParam ? parseInt(fromStepParam, 10) : null)
+                    : (session && session.current_step > 0 && (passedNycGate || exp.mode === 'test') ? session.current_step : null);
                 const init = async () => {
                     if (fromIdx !== null && fromIdx >= 0 && fromIdx < stps.length) {
-                        // Start from a specific step (via ?from= param)
                         const targetStep = stps[fromIdx];
                         const targetSceneId = targetStep.scene_id || firstSceneId;
                         if (targetSceneId) setCurrentSceneId(targetSceneId);
@@ -729,15 +522,9 @@ export default function PlayPage() {
                     }
                 };
 
-                // Skip NYC gate when: previewing (dashboard), test mode (editor),
-                // or session was already gated and accepted (in_nyc === 'yes').
-                // ?from= alone does NOT skip the gate (pre-2026-05-18 it did; an
-                // attacker with a token could craft /play/[id]?token=X&from=1 to
-                // bypass the gate). We only allow ?from= to skip if the resumed
-                // session has in_nyc === 'yes' — meaning the user already passed
-                // the gate in a prior session.
-                const skipNycGate = isPreview || isTestMode
-                    || (resumedInNyc === 'yes');
+                // The gate is skipped only in the editor, in test experiences, and
+                // when the server says this walk already passed it.
+                const skipNycGate = isPreview || exp.mode === 'test' || passedNycGate;
 
                 if (skipNycGate) {
                     init();
@@ -755,8 +542,9 @@ export default function PlayPage() {
                     setNycCheckPhase('asking');
                 }
             }
-        }).catch((err) => {
-            // Without this, a single failed Firestore read (common on flaky IG
+        };
+        start().catch((err) => {
+            // Without this, a single failed request (common on flaky IG
             // in-app browsers) leaves loading=true forever → infinite spinner.
             console.error('[player] initial data load failed', err);
             setLoadError(true);
@@ -775,10 +563,7 @@ export default function PlayPage() {
 
     const handleSend = async () => {
         // NYC gate is button-driven on every turn now — no free-text path.
-        if (nycCheckPhase === 'asking'
-            || nycCheckPhase === 'asking_unclear_confirm'
-            || nycCheckPhase === 'asking_no_confirm'
-            || nycCheckPhase === 'rejected') return;
+        if (nycCheckPhase !== 'none') return;
         // If in rating phase, route to rating handler
         if (ratingPhase === 'asking') {
             await handleRatingSend();
@@ -792,12 +577,9 @@ export default function PlayPage() {
         setSending(true);
 
         try {
-            const res = await fetch(`/api/experiences/${id}/preview`, {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ userMessage: userMsg.content, stepIndex, stepId: steps[stepIndex]?.id, lang }),
-            });
-            const data = await res.json();
+            // The walk goes on even if this call fails: the reply is only flavor.
+            const res = await askServer({ userMessage: userMsg.content, stepIndex, stepId: steps[stepIndex]?.id }).catch(() => null);
+            const data = res?.ok ? await res.json() : { response: lang === 'en' ? 'Good. Keep going.' : 'Bien. Sigamos.' };
 
             // ─── Per-step message cap (linger only on questions) ──────────────
             // Default = advance every turn (1 LLM call, keeps the tourist moving).
@@ -834,7 +616,7 @@ export default function PlayPage() {
 
             const systemMsg: PreviewMessage = {
                 role: 'system',
-                content: data.response ?? data.error ?? 'Error desconocido',
+                content: data.response ?? (lang === 'en' ? 'Good. Keep going.' : 'Bien. Sigamos.'),
                 timestamp: new Date().toISOString(),
                 evaluation: 'correct',
                 media_type: nextMedia?.media_type ?? undefined,
@@ -886,11 +668,13 @@ export default function PlayPage() {
                     } else {
                         await handleExperienceComplete();
                     }
+                } else {
+                    await handleExperienceComplete();
                 }
             }
         } catch {
             setMessages(prev => [...prev, {
-                role: 'system', content: 'Ups, no se pudo enviar el mensaje.', timestamp: new Date().toISOString(),
+                role: 'system', content: lang === 'en' ? 'Something went wrong. Please send that again.' : 'Algo falló. Mandalo de nuevo, por favor.', timestamp: new Date().toISOString(),
             }]);
         }
         setSending(false);
@@ -948,30 +732,27 @@ export default function PlayPage() {
         </div>
     );
 
-    if (paywallStatus === 'checking') return (
-        <div style={{ height: '100vh', display: 'flex', alignItems: 'center', justifyContent: 'center', background: '#000', fontFamily: "'Fira Code', monospace" }}>
-            <div style={{ textAlign: 'center', color: '#00ff41' }}>
-                <div style={{ fontSize: 18, marginBottom: 12 }}>
-                    {lang === 'en' ? 'Verifying access...' : 'Verificando acceso...'}
-                </div>
-                <div style={{ fontSize: 13, opacity: 0.6 }}>
-                    {lang === 'en' ? 'This may take a few seconds' : 'Esto puede tardar unos segundos'}
-                </div>
-            </div>
-        </div>
-    );
-
-    if (paywallStatus === 'blocked' || paywallStatus === 'invalid' || paywallStatus === 'expired' || paywallStatus === 'used') {
+    if (paywallStatus !== 'none') {
         const t = (en: string, es: string) => lang === 'en' ? en : es;
-        const headline =
-            paywallStatus === 'blocked' ? t('Access required', 'Acceso requerido') :
-            paywallStatus === 'invalid' ? t('Invalid link', 'Link inválido') :
-            paywallStatus === 'expired' ? t('Link expired', 'Link expirado') :
-            t('Link already used', 'Link ya utilizado');
-        const blockedBody = t(
-            'This experience needs a ticket — and you need to be in New York City to play. Visit storyhunt.city to purchase access.',
-            'Esta experiencia necesita un ticket — y tenés que estar en Nueva York para jugarla. Comprala en storyhunt.city.',
-        );
+        const [headline, body] = {
+            blocked: [t('Access required', 'Acceso requerido'), t(
+                'This experience needs a ticket — and you need to be in New York City to play. Visit storyhunt.city to purchase access.',
+                'Esta experiencia necesita un ticket — y tenés que estar en Nueva York para jugarla. Comprala en storyhunt.city.',
+            )],
+            invalid: [t('Invalid link', 'Link inválido'), t(
+                'This access link is not valid. Check that you copied it complete from your email.',
+                'Este link de acceso no es válido. Fijate que lo hayas copiado completo desde tu email.',
+            )],
+            expired: [t('Link expired', 'Link expirado'), t('This access link has expired.', 'Este link de acceso venció.')],
+            used: [t('Link already used', 'Link ya utilizado'), t(
+                'This access link has already been used the maximum number of times.',
+                'Este link ya se usó la cantidad máxima de veces.',
+            )],
+            refunded: [t('Purchase refunded', 'Compra reembolsada'), t(
+                'This purchase was refunded, so the link is no longer active.',
+                'Esta compra fue reembolsada, así que el link ya no está activo.',
+            )],
+        }[paywallStatus];
         return (
             <div style={{
                 height: '100vh', display: 'flex', alignItems: 'center', justifyContent: 'center',
@@ -988,7 +769,7 @@ export default function PlayPage() {
                         {headline}
                     </div>
                     <div style={{ fontSize: 14, color: '#94A3B8', lineHeight: 1.6, marginBottom: 24 }}>
-                        {paywallStatus === 'blocked' ? blockedBody : paywallMessage}
+                        {body}
                     </div>
                     <a href="https://storyhunt.city" style={{
                         display: 'inline-block', padding: '10px 24px',
@@ -1016,10 +797,8 @@ export default function PlayPage() {
     const waitingForResponse = !completed && currentStep?.requires_response;
 
     const isRatingInput = ratingPhase === 'asking';
-    const isNycInput = nycCheckPhase === 'asking';
-    const isNycConfirm = nycCheckPhase === 'asking_unclear_confirm' || nycCheckPhase === 'asking_no_confirm';
     const isNycRejected = nycCheckPhase === 'rejected';
-    const isNycButtons = isNycInput || isNycConfirm;
+    const isNycButtons = nycCheckPhase === 'asking';
     const isSystemDisable = (isNycButtons || isNycRejected)
         ? true
         : isRatingInput

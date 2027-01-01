@@ -1,58 +1,66 @@
 import type { NextConfig } from "next";
 
-// Security headers — sent on every response. Tightened 2026-05-18 pre-OTA
-// launch. Values are intentionally conservative; loosen on a per-path basis
-// if a third-party widget breaks.
-// X-Frame-Options is declared per-route (DENY for default + dashboard,
-// SAMEORIGIN for /play/* so the editor preview iframe works). Next.js
-// concatenates headers across matching rules, so keeping it out of the shared
-// list is the only way to avoid emitting both DENY and SAMEORIGIN on /play.
-const SECURITY_HEADERS = [
-  // Browsers stick to HTTPS for 2 years. HSTS already added at the edge by Vercel.
+const isDev = process.env.NODE_ENV === 'development';
+
+type Sources = Partial<Record<'script' | 'connect' | 'img' | 'frame' | 'form', string>>;
+
+// Content-Security-Policy: lists the only hosts a page may load code from or
+// send data to. Inline scripts stay allowed because Next.js injects them into
+// statically rendered pages.
+const csp = (ancestors: "'none'" | "'self'", extra: Sources = {}) => [
+  "default-src 'self'",
+  `script-src 'self' 'unsafe-inline'${isDev ? " 'unsafe-eval'" : ''} ${extra.script ?? ''}`,
+  "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
+  "font-src 'self' data: https://fonts.gstatic.com",
+  // Experience photos, audio and video are hosted in several places.
+  `img-src 'self' data: blob: https: ${extra.img ?? ''}`,
+  "media-src 'self' data: blob: https:",
+  // Firebase: admin login and the dashboard's database reads.
+  `connect-src 'self' https://identitytoolkit.googleapis.com https://securetoken.googleapis.com https://firestore.googleapis.com ${extra.connect ?? ''}`,
+  "worker-src 'self' blob:",
+  `frame-src 'self' ${extra.frame ?? ''}`,
+  `form-action 'self' ${extra.form ?? ''}`,
+  "object-src 'none'",
+  "base-uri 'self'",
+  `frame-ancestors ${ancestors}`,
+].map(rule => rule.replace(/\s+/g, ' ').trim()).join('; ');
+
+// Meta Pixel, GA4 and PostHog: only where components/Analytics.tsx loads them.
+const MARKETING: Sources = {
+  script: 'https://connect.facebook.net https://www.googletagmanager.com https://*.posthog.com',
+  connect: 'https://www.facebook.com https://connect.facebook.net https://www.googletagmanager.com https://*.google-analytics.com https://*.analytics.google.com https://*.g.doubleclick.net https://www.google.com https://*.posthog.com',
+  frame: 'https://www.facebook.com https://www.googletagmanager.com',
+  form: 'https://www.facebook.com',
+};
+
+const headersFor = (policy: string, frame: 'DENY' | 'SAMEORIGIN', options: { noindex?: boolean; referrer?: string } = {}) => [
+  // Browsers stick to HTTPS for 2 years.
   { key: 'Strict-Transport-Security', value: 'max-age=63072000; includeSubDomains; preload' },
-  // Disallow MIME-sniffing.
   { key: 'X-Content-Type-Options', value: 'nosniff' },
-  // Strict referrer policy to avoid leaking ?token=SH-XXX in Referer.
-  { key: 'Referrer-Policy', value: 'strict-origin-when-cross-origin' },
-  // Cut surface for fingerprinting / unused APIs.
+  { key: 'Referrer-Policy', value: options.referrer ?? 'strict-origin-when-cross-origin' },
   { key: 'Permissions-Policy', value: 'camera=(), microphone=(), geolocation=(self), payment=(self)' },
+  { key: 'X-Frame-Options', value: frame },
+  { key: 'Content-Security-Policy', value: policy },
+  ...(options.noindex ? [{ key: 'X-Robots-Tag', value: 'noindex, nofollow, noarchive, nosnippet' }] : []),
 ];
 
 const nextConfig: NextConfig = {
   serverExternalPackages: ['firebase-admin'],
+  poweredByHeader: false,
 
+  // Next.js adds up the headers of every rule that matches, so each path must
+  // match exactly one of these.
   async headers() {
     return [
-      // Player: allow same-origin framing so the dashboard editor can embed
-      // /play/[id] in its preview iframe. Third parties still can't clickjack
-      // the paywall (frame-ancestors 'self' enforces it in modern browsers).
-      {
-        source: '/play/:path*',
-        headers: [
-          ...SECURITY_HEADERS,
-          { key: 'X-Frame-Options', value: 'SAMEORIGIN' },
-          { key: 'Content-Security-Policy', value: "frame-ancestors 'self'" },
-          { key: 'X-Robots-Tag', value: 'noindex, nofollow, noarchive, nosnippet' },
-        ],
-      },
-      // Dashboard is admin-only.
-      {
-        source: '/dashboard/:path*',
-        headers: [
-          ...SECURITY_HEADERS,
-          { key: 'X-Frame-Options', value: 'DENY' },
-          { key: 'X-Robots-Tag', value: 'noindex, nofollow' },
-        ],
-      },
-      // Default headers for everything else (skips /play and /dashboard so
-      // their X-Frame-Options values don't collide with the rules above).
-      {
-        source: '/:path((?!play|dashboard).*)',
-        headers: [
-          ...SECURITY_HEADERS,
-          { key: 'X-Frame-Options', value: 'DENY' },
-        ],
-      },
+      // Access link page: reports the sale after a purchase.
+      { source: '/play/t/:path*', headers: headersFor(csp("'none'", MARKETING), 'DENY', { noindex: true, referrer: 'same-origin' }) },
+      // Player: the dashboard editor embeds it, nobody else can. No third-party code.
+      { source: '/play/:id', headers: headersFor(csp("'self'"), 'SAMEORIGIN', { noindex: true, referrer: 'same-origin' }) },
+      // Admin area: no third-party code.
+      { source: '/dashboard/:path*', headers: headersFor(csp("'none'"), 'DENY', { noindex: true }) },
+      { source: '/login', headers: headersFor(csp("'none'"), 'DENY', { noindex: true }) },
+      // Everything else.
+      { source: '/((?!play/|dashboard(?:/|$)|login$).*)', headers: headersFor(csp("'none'", MARKETING), 'DENY') },
     ];
   },
 };

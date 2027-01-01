@@ -1,18 +1,18 @@
 import {
     collection, doc, addDoc, getDoc, getDocs, updateDoc,
-    deleteDoc, query, where, orderBy, Timestamp, writeBatch,
+    deleteDoc, query, where, orderBy, writeBatch,
 } from 'firebase/firestore';
 import { db } from './firebase';
-import type { Experience, ExperienceFormData, Step, StepFormData, Scene, SceneFormData, UserSession, Interaction, ExperienceMetrics, Contact, AIGeneratedExperience, DiscountCoupon, DiscountCouponFormData, AccessToken, Sale } from './types';
+import type { Experience, ExperienceFormData, Step, StepFormData, Scene, SceneFormData, UserSession, Interaction, ExperienceMetrics, Contact, AIGeneratedExperience, DiscountCoupon, DiscountCouponFormData, Sale } from './types';
 
 const now = () => new Date().toISOString();
 
 // ─── Experiences ──────────────────────────────────────────────────────────────
 
-// Strips sensitive fields that should never reach the browser. The
-// `experiences` Firestore rule allows public read, so any field returned by
-// these helpers ends up in the client bundle. Server-side callers that need
-// the raw doc (LLM eval, publish pipeline) should use Admin SDK.
+// Everything in this file runs in the admin's browser and only works for
+// accounts that firestore.rules recognizes as admins. Customers never use it:
+// the player gets its data from /api/play/[id]/start.
+// The AI key is write-only from the dashboard, so it is dropped when reading.
 function stripSensitive(exp: Record<string, unknown>): Experience {
     const { llm_api_key, ...safe } = exp;
     void llm_api_key;
@@ -28,14 +28,6 @@ export async function getExperience(id: string): Promise<Experience | null> {
     const snap = await getDoc(doc(db, 'experiences', id));
     if (!snap.exists()) return null;
     return stripSensitive({ id: snap.id, ...snap.data() });
-}
-
-export async function getExperienceBySlug(slug: string): Promise<Experience | null> {
-    const q = query(collection(db, 'experiences'), where('slug', '==', slug));
-    const snap = await getDocs(q);
-    if (snap.empty) return null;
-    const doc = snap.docs[0];
-    return stripSensitive({ id: doc.id, ...doc.data() });
 }
 
 export async function createExperience(data: ExperienceFormData): Promise<string> {
@@ -166,29 +158,6 @@ export async function getSessions(experienceId?: string): Promise<UserSession[]>
     return snap.docs.map(d => ({ id: d.id, ...d.data() } as UserSession));
 }
 
-export async function createSession(data: {
-    experience_id: string;
-    email?: string;
-    lang?: 'es' | 'en';
-    total_steps: number;
-}): Promise<string> {
-    const ref = await addDoc(collection(db, 'user_sessions'), {
-        experience_id: data.experience_id,
-        email: data.email || '',
-        lang: data.lang || 'es',
-        current_step: 0,
-        total_steps: data.total_steps,
-        status: 'in_progress',
-        started_at: now(),
-    });
-    return ref.id;
-}
-
-export async function updateSession(sessionId: string, data: Partial<UserSession>): Promise<void> {
-    const cleanData = Object.fromEntries(Object.entries(data).filter(([_, v]) => v !== undefined));
-    await updateDoc(doc(db, 'user_sessions', sessionId), cleanData);
-}
-
 // ─── Metrics ──────────────────────────────────────────────────────────────────
 
 export async function getMetrics(experienceId: string): Promise<ExperienceMetrics> {
@@ -238,27 +207,6 @@ export async function getTotalCost(): Promise<number> {
     let total = 0;
     snap.docs.forEach(d => { total += (d.data() as Interaction).estimated_cost ?? 0; });
     return total;
-}
-
-// ─── Save a single LLM interaction (for cost tracking) ────────────────────────
-
-export async function saveInteraction(data: {
-    session_id: string;        // Use 'preview-{experienceId}' for previews
-    experience_id: string;
-    user_message: string;
-    system_response: string;
-    tokens_consumed: number;
-    estimated_cost: number;
-}): Promise<void> {
-    try {
-        await addDoc(collection(db, 'interactions'), {
-            ...data,
-            timestamp: now(),
-        });
-    } catch (e) {
-        // Non-critical — don't throw, just log
-        console.warn('[saveInteraction] Failed to save cost data:', e);
-    }
 }
 
 // ─── Cost aggregated per experience (for experience list) ─────────────────────
@@ -357,19 +305,6 @@ export async function getCoupons(): Promise<DiscountCoupon[]> {
     return snap.docs.map(d => ({ id: d.id, ...d.data() } as DiscountCoupon));
 }
 
-export async function getCoupon(id: string): Promise<DiscountCoupon | null> {
-    const snap = await getDoc(doc(db, 'discount_coupons', id));
-    if (!snap.exists()) return null;
-    return { id: snap.id, ...snap.data() } as DiscountCoupon;
-}
-
-export async function getCouponByCode(code: string): Promise<DiscountCoupon | null> {
-    const q = query(collection(db, 'discount_coupons'), where('code', '==', code.toUpperCase()));
-    const snap = await getDocs(q);
-    if (snap.empty) return null;
-    return { id: snap.docs[0].id, ...snap.docs[0].data() } as DiscountCoupon;
-}
-
 export async function createCoupon(data: DiscountCouponFormData & { stripe_coupon_id?: string; stripe_promo_id?: string }): Promise<string> {
     const ref = await addDoc(collection(db, 'discount_coupons'), {
         ...data,
@@ -388,78 +323,7 @@ export async function deleteCoupon(id: string): Promise<void> {
     await deleteDoc(doc(db, 'discount_coupons', id));
 }
 
-// ─── Access Tokens ───────────────────────────────────────────────────────────
-
-function generateToken(): string {
-    const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'; // no 0/O/1/I for readability
-    let token = 'SH-';
-    for (let i = 0; i < 6; i++) token += chars[Math.floor(Math.random() * chars.length)];
-    return token;
-}
-
-export async function createAccessToken(data: {
-    experience_id: string;
-    lang: 'es' | 'en';
-    email: string;
-    max_uses?: number;
-    expires_hours?: number;
-    stripe_session_id?: string;
-}): Promise<AccessToken> {
-    const token = generateToken();
-    const expiresAt = new Date(Date.now() + (data.expires_hours ?? 720) * 60 * 60 * 1000).toISOString();
-    const tokenData = {
-        token,
-        experience_id: data.experience_id,
-        lang: data.lang,
-        email: data.email,
-        max_uses: data.max_uses ?? 2,
-        times_used: 0,
-        status: 'active' as const,
-        expires_at: expiresAt,
-        stripe_session_id: data.stripe_session_id,
-        created_at: now(),
-    };
-    const ref = await addDoc(collection(db, 'access_tokens'), tokenData);
-    return { id: ref.id, ...tokenData };
-}
-
-export async function getAccessToken(token: string): Promise<AccessToken | null> {
-    const q = query(collection(db, 'access_tokens'), where('token', '==', token));
-    const snap = await getDocs(q);
-    if (snap.empty) return null;
-    return { id: snap.docs[0].id, ...snap.docs[0].data() } as AccessToken;
-}
-
-export async function getAccessTokens(): Promise<AccessToken[]> {
-    const q = query(collection(db, 'access_tokens'), orderBy('created_at', 'desc'));
-    const snap = await getDocs(q);
-    return snap.docs.map(d => ({ id: d.id, ...d.data() } as AccessToken));
-}
-
-export async function useAccessToken(id: string): Promise<void> {
-    const snap = await getDoc(doc(db, 'access_tokens', id));
-    if (!snap.exists()) return;
-    const data = snap.data() as AccessToken;
-    const newTimesUsed = (data.times_used ?? 0) + 1;
-    const updates: Partial<AccessToken> = {
-        times_used: newTimesUsed,
-        used_at: now(),
-    };
-    if (newTimesUsed >= (data.max_uses ?? 2)) {
-        updates.status = 'used';
-    }
-    await updateDoc(doc(db, 'access_tokens', id), updates);
-}
-
 // ─── Sales ───────────────────────────────────────────────────────────────────
-
-export async function createSale(data: Omit<Sale, 'id' | 'created_at'>): Promise<string> {
-    const ref = await addDoc(collection(db, 'sales'), {
-        ...data,
-        created_at: now(),
-    });
-    return ref.id;
-}
 
 export async function getSales(): Promise<Sale[]> {
     const q = query(collection(db, 'sales'), orderBy('created_at', 'desc'));

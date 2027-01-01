@@ -1,9 +1,7 @@
 import { NextResponse } from 'next/server';
-import { Resend } from 'resend';
-
-const resend = process.env.RESEND_API_KEY ? new Resend(process.env.RESEND_API_KEY) : null;
-const CRON_SECRET = process.env.CRON_SECRET || '';
-const NOTIFICATION_EMAIL = process.env.NOTIFICATION_EMAIL || '';
+import { rejectUnlessCron } from '@/lib/cron-auth';
+import { escapeHtml } from '@/lib/html';
+import { alertAdmins } from '@/lib/mailer';
 
 // Accept either env var name. Vercel/.env.local use META_ADS_TOKEN; the original
 // code read META_ADS_ACCESS_TOKEN (which was never set → cron returned "not configured").
@@ -108,7 +106,7 @@ function buildReportHtml(today?: InsightData, last7?: InsightData, lifetime?: In
       const cv = purchases(ad);
       return `
       <tr>
-        <td style="padding:8px 10px;border-bottom:1px solid #1a1a2e;color:#e0e0e0;font-size:12px">${ad.ad_name || '—'}</td>
+        <td style="padding:8px 10px;border-bottom:1px solid #1a1a2e;color:#e0e0e0;font-size:12px">${escapeHtml(ad.ad_name || '—')}</td>
         <td style="padding:8px 10px;border-bottom:1px solid #1a1a2e;color:#fff;text-align:right">${parseInt(ad.impressions).toLocaleString()}</td>
         <td style="padding:8px 10px;border-bottom:1px solid #1a1a2e;color:#00d2ff;text-align:right">${actionValue(ad.actions, 'link_click')}</td>
         <td style="padding:8px 10px;border-bottom:1px solid #1a1a2e;color:#fff;text-align:right">${parseFloat(ad.ctr).toFixed(1)}%</td>
@@ -147,10 +145,8 @@ function buildReportHtml(today?: InsightData, last7?: InsightData, lifetime?: In
 }
 
 export async function GET(request: Request) {
-  const authHeader = request.headers.get('authorization');
-  if (CRON_SECRET && authHeader !== `Bearer ${CRON_SECRET}`) {
-    return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
-  }
+  const rejected = rejectUnlessCron(request);
+  if (rejected) return rejected;
 
   if (!META_TOKEN) {
     return NextResponse.json({ error: 'Meta token not configured (set META_ADS_TOKEN or META_ADS_ACCESS_TOKEN)' }, { status: 500 });
@@ -166,14 +162,10 @@ export async function GET(request: Request) {
 
     const html = buildReportHtml(today[0], last7[0], lifetime[0], last7Ads);
 
-    if (resend && NOTIFICATION_EMAIL) {
-      await resend.emails.send({
-        from: 'StoryHunt <hello@storyhunt.city>',
-        to: NOTIFICATION_EMAIL,
-        subject: `Campaign Report — ${new Date().toLocaleDateString('en-US', { month: 'short', day: 'numeric' })}`,
-        html,
-      });
-    }
+    const emailSent = await alertAdmins(
+      `Campaign Report — ${new Date().toLocaleDateString('en-US', { month: 'short', day: 'numeric' })}`,
+      html,
+    );
 
     return NextResponse.json({
       success: true,
@@ -183,12 +175,12 @@ export async function GET(request: Request) {
       lifetime: lifetime[0] || null,
       last7Ads: last7Ads.length,
       purchases7d: purchases(last7[0]),
-      emailSent: !!(resend && NOTIFICATION_EMAIL),
+      emailSent,
     });
   } catch (error) {
     console.error('Campaign report error:', error);
     return NextResponse.json(
-      { error: error instanceof Error ? error.message : 'Unknown error' },
+      { error: 'Campaign report failed' },
       { status: 500 },
     );
   }

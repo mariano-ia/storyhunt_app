@@ -101,53 +101,33 @@ export async function adminCreateSession(data: {
     return ref.id;
 }
 
-export async function adminUpdateSession(sessionId: string, data: Record<string, any>): Promise<void> {
-    const cleanData = Object.fromEntries(Object.entries(data).filter(([, v]) => v !== undefined));
-    await getAdminDb().collection('user_sessions').doc(sessionId).update(cleanData);
-}
-
 // ─── Auth ────────────────────────────────────────────────────────────────────
 
-// verifyAuth validates the bearer token AND verifies the caller is in the
-// `admins` collection. Without the allowlist check, any Firebase user (and
-// since email/password sign-up is enabled by default, anyone on the internet
-// can self-mint one) would have admin privileges — the bug discovered in the
-// 2026-05-18 audit. The admin allowlist is the authoritative gate.
-//
-// Admin docs are keyed by lowercase email with shape { email, status, ... }.
-// A doc with status === 'invited' is also considered active (post-invite flow).
-export async function verifyAuth(request: Request): Promise<{ uid: string; email?: string } | null> {
+// Being signed in is NOT enough: in November 2026 an intruder registered their
+// own Firebase accounts and wrote to the database. The caller must also have a
+// document in `admins`, whose id is their Firebase uid (firestore.rules checks
+// that same document, so API and database agree on who is an admin).
+
+export const getAdminAuth = () => getAuth(getAdminApp());
+
+const ADMIN_STATUSES = ['active', 'invited'];
+
+export async function verifyAuth(request: Request): Promise<{ uid: string; email: string } | null> {
     const authHeader = request.headers.get('authorization');
     if (!authHeader?.startsWith('Bearer ')) return null;
 
-    const token = authHeader.slice(7);
     try {
-        const app = getAdminApp();
-        const auth = getAuth(app);
-        const decoded = await auth.verifyIdToken(token);
-        const email = decoded.email?.toLowerCase();
-        if (!email) return null;
-
-        const allowed = await isAdmin(email);
-        if (!allowed) {
-            console.warn(`[verifyAuth] Reject non-admin user: ${email}`);
+        // `true`: also rejects disabled users and sessions that were revoked.
+        const decoded = await getAdminAuth().verifyIdToken(authHeader.slice(7), true);
+        const ref = getAdminDb().collection('admins').doc(decoded.uid);
+        const admin = (await ref.get()).data();
+        if (!admin || !ADMIN_STATUSES.includes(admin.status)) {
+            console.warn(`[verifyAuth] Rejected non-admin uid ${decoded.uid}`);
             return null;
         }
-        return { uid: decoded.uid, email };
+        if (admin.status === 'invited') await ref.update({ status: 'active', activated_at: new Date().toISOString() });
+        return { uid: decoded.uid, email: decoded.email?.toLowerCase() ?? '' };
     } catch {
         return null;
     }
-}
-
-export async function isAdmin(email: string): Promise<boolean> {
-    if (!email) return false;
-    const snap = await getAdminDb()
-        .collection('admins')
-        .where('email', '==', email.toLowerCase())
-        .limit(1)
-        .get();
-    if (snap.empty) return false;
-    const status = snap.docs[0].data().status;
-    // Treat both 'active' and 'invited' as admin (invitee accepted via password reset).
-    return status === 'active' || status === 'invited';
 }

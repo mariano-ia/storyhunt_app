@@ -1,9 +1,7 @@
 import type { Metadata, Viewport } from 'next';
 import './globals.css';
 import { AuthProvider } from '@/lib/auth';
-import MetaPixel from '@/components/MetaPixel';
-import GA4 from '@/components/GA4';
-import PostHogProvider from '@/components/PostHogProvider';
+import Analytics from '@/components/Analytics';
 
 export const viewport: Viewport = {
   width: 'device-width',
@@ -21,13 +19,10 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
   return (
     <html lang="es">
       <body>
-        <MetaPixel />
-        <GA4 />
-        <PostHogProvider>
-          <AuthProvider>
-            {children}
-          </AuthProvider>
-        </PostHogProvider>
+        <Analytics />
+        <AuthProvider>
+          {children}
+        </AuthProvider>
       </body>
     </html>
   );

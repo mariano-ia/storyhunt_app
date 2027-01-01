@@ -2,6 +2,8 @@
 import { useEffect, useState } from 'react';
 import { Users, UserPlus, Mail, Clock, CheckCircle, RefreshCw, Trash2 } from 'lucide-react';
 import { authFetch } from '@/lib/api';
+import { useAuth } from '@/lib/auth';
+import ConfirmModal from '@/components/ConfirmModal';
 
 interface AdminUser {
     id: string;
@@ -11,6 +13,9 @@ interface AdminUser {
 }
 
 export default function UsersPage() {
+    const { user } = useAuth();
+    const [toRevoke, setToRevoke] = useState<AdminUser | null>(null);
+    const [revoking, setRevoking] = useState(false);
     const [admins, setAdmins] = useState<AdminUser[]>([]);
     const [loading, setLoading] = useState(true);
     const [inviteEmail, setInviteEmail] = useState('');
@@ -55,8 +60,34 @@ export default function UsersPage() {
         setInviting(false);
     };
 
+    const handleRevoke = async () => {
+        if (!toRevoke) return;
+        setRevoking(true);
+        setError('');
+        setSuccess('');
+        const res = await authFetch('/api/users/invite', {
+            method: 'DELETE',
+            body: JSON.stringify({ uid: toRevoke.id }),
+        });
+        const data = await res.json();
+        if (res.ok) setSuccess(`${toRevoke.email} ya no puede entrar al panel.`);
+        else setError(data.error ?? 'No se pudo quitar el acceso.');
+        setToRevoke(null);
+        setRevoking(false);
+        load();
+    };
+
     return (
         <div>
+            {toRevoke && (
+                <ConfirmModal
+                    title="Quitar acceso"
+                    message={`${toRevoke.email} va a perder el acceso al panel de inmediato.`}
+                    onConfirm={handleRevoke}
+                    onCancel={() => setToRevoke(null)}
+                    loading={revoking}
+                />
+            )}
             <div className="page-header">
                 <div>
                     <h1 className="page-title">Usuarios</h1>
@@ -227,8 +258,14 @@ export default function UsersPage() {
                                     color: 'var(--brand-primary-light)',
                                     border: '1px solid rgba(124,58,237,0.2)',
                                 }}>
-                                    Superadmin
+                                    {admin.status === 'invited' ? 'Invitado' : 'Superadmin'}
                                 </span>
+                                {admin.id !== user?.uid && (
+                                    <button className="btn btn-ghost btn-icon btn-sm" title="Quitar acceso"
+                                        onClick={() => setToRevoke(admin)} style={{ color: 'var(--danger)' }}>
+                                        <Trash2 size={14} />
+                                    </button>
+                                )}
                             </div>
                         ))}
                     </div>

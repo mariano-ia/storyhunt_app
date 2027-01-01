@@ -1,78 +1,33 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { getAdminDb } from '@/lib/firebase-admin';
+import { unsubscribe } from '@/lib/contacts';
+import { limited } from '@/lib/rate-limit';
+import { clientIp, fail, normalizeEmail, readJson } from '@/lib/request';
 
-// ─── POST /api/unsubscribe ────────────────────────────────────────────────
-// Marks a contact as unsubscribed so the nurturing cron skips them. Wired
-// from the List-Unsubscribe email header (one-click) and the /unsubscribe
-// landing page.
-//
-// Accepts JSON `{ email }` (one-click POST from Gmail/Outlook) or form-urlencoded.
-// CAN-SPAM compliance: must work without auth, fast acknowledgement.
+// ─── /api/unsubscribe ────────────────────────────────────────────────────────
+// POST: marks the contact as unsubscribed. Two callers:
+//   - Gmail/Outlook one-click (RFC 8058): ?email=… with a form body.
+//   - The /unsubscribe page: JSON { email }.
+// GET changes nothing (link scanners and prefetchers open every URL in an
+// email): it takes the person to the confirmation page.
 
 export async function POST(req: NextRequest) {
+    const tooMany = await limited({ name: 'unsubscribe', key: clientIp(req), max: 60, windowSec: 600 });
+    if (tooMany) return tooMany;
+
+    const fromUrl = req.nextUrl.searchParams.get('email');
+    const email = normalizeEmail(fromUrl ?? (await readJson(req, 1_024))?.email);
+    if (!email) return fail(400, 'A valid email is required');
+
     try {
-        let email = '';
-        const contentType = req.headers.get('content-type') || '';
-        if (contentType.includes('application/x-www-form-urlencoded')) {
-            const form = await req.formData();
-            email = String(form.get('email') || form.get('List-Unsubscribe') || '');
-        } else {
-            const body = await req.json().catch(() => ({}));
-            email = body.email || '';
-        }
-        const normalized = email.trim().toLowerCase();
-        if (!normalized || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(normalized)) {
-            return NextResponse.json({ error: 'email required' }, { status: 400 });
-        }
-
-        const db = getAdminDb();
-        const snap = await db.collection('contacts').where('email', '==', normalized).get();
-        const nowIso = new Date().toISOString();
-        if (snap.empty) {
-            // Create a row so future contact creates respect the unsubscribe.
-            await db.collection('contacts').add({
-                email: normalized,
-                source: 'unsubscribe',
-                unsubscribed: true,
-                unsubscribed_at: nowIso,
-                created_at: nowIso,
-            });
-        } else {
-            for (const doc of snap.docs) {
-                await doc.ref.update({ unsubscribed: true, unsubscribed_at: nowIso });
-            }
-        }
-
+        await unsubscribe(email);
         return NextResponse.json({ ok: true });
     } catch (err) {
-        const message = err instanceof Error ? err.message : 'Error';
-        return NextResponse.json({ error: message }, { status: 500 });
+        console.error('[unsubscribe]', err);
+        return fail(500, 'Something went wrong');
     }
 }
 
 export async function GET(req: NextRequest) {
-    // Accept GET ?email=... for plain mailto: unsubscribe links that wrap
-    // into a fetch.
-    const email = req.nextUrl.searchParams.get('email') || '';
-    const normalized = email.trim().toLowerCase();
-    if (!normalized || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(normalized)) {
-        return NextResponse.json({ error: 'email required' }, { status: 400 });
-    }
-    const db = getAdminDb();
-    const snap = await db.collection('contacts').where('email', '==', normalized).get();
-    const nowIso = new Date().toISOString();
-    if (snap.empty) {
-        await db.collection('contacts').add({
-            email: normalized,
-            source: 'unsubscribe',
-            unsubscribed: true,
-            unsubscribed_at: nowIso,
-            created_at: nowIso,
-        });
-    } else {
-        for (const doc of snap.docs) {
-            await doc.ref.update({ unsubscribed: true, unsubscribed_at: nowIso });
-        }
-    }
-    return NextResponse.json({ ok: true });
+    const email = normalizeEmail(req.nextUrl.searchParams.get('email'));
+    return NextResponse.redirect(`https://storyhunt.city/unsubscribe${email ? `?email=${encodeURIComponent(email)}` : ''}`, 302);
 }

@@ -1,6 +1,7 @@
 'use client';
 import { useEffect, useState } from 'react';
 import { TrendingDown, DollarSign, Users, Activity, RefreshCw } from 'lucide-react';
+import { authFetch } from '@/lib/api';
 
 // ─── Types ──────────────────────────────────────────────────────────────────
 
@@ -44,7 +45,7 @@ export default function FunnelPage() {
     const load = async (d: number) => {
         setLoading(true);
         try {
-            const res = await fetch(`/api/dashboard/funnel?days=${d}`);
+            const res = await authFetch(`/api/dashboard/funnel?days=${d}`);
             if (res.ok) setData(await res.json());
         } finally {
             setLoading(false);

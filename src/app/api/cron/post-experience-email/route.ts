@@ -1,11 +1,12 @@
 import { NextResponse } from 'next/server';
 import { getAdminDb } from '@/lib/firebase-admin';
 import { logCronRun } from '@/lib/cron-log';
-import { Resend } from 'resend';
+import { rejectUnlessCron } from '@/lib/cron-auth';
+import { isUnsubscribed } from '@/lib/contacts';
+import { escapeHtml } from '@/lib/html';
+import { sendEmail } from '@/lib/mailer';
 import { reviewWithTAEmail } from '@/lib/email-templates';
 
-const resend = process.env.RESEND_API_KEY ? new Resend(process.env.RESEND_API_KEY) : null;
-const CRON_SECRET = process.env.CRON_SECRET || '';
 const COUPON_CODE = 'THANKYOU40';
 
 // ─── GET /api/cron/post-experience-email ────────────────────────────────────
@@ -13,12 +14,10 @@ const COUPON_CODE = 'THANKYOU40';
 // and haven't received a review email yet. Sends review request + 40% coupon.
 
 export async function GET(request: Request) {
-    const authHeader = request.headers.get('authorization');
-    if (CRON_SECRET && authHeader !== `Bearer ${CRON_SECRET}`) {
-        return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
-    }
+    const rejected = rejectUnlessCron(request);
+    if (rejected) return rejected;
 
-    if (!resend) {
+    if (!process.env.RESEND_API_KEY) {
         return NextResponse.json({ error: 'RESEND_API_KEY not configured' }, { status: 500 });
     }
 
@@ -46,6 +45,8 @@ export async function GET(request: Request) {
             if (data.review_email_sent) return false;
             // Must have email
             if (!data.email) return false;
+            // Opened the link but never started the walk (still not in NYC)
+            if (data.activated_at === null) return false;
             // Must not be refunded
             if (data.status === 'refunded') return false;
             return true;
@@ -56,11 +57,12 @@ export async function GET(request: Request) {
             return NextResponse.json({ message: 'No eligible users for review email', checked: tokensSnap.size });
         }
 
-        const results: { email: string; success: boolean; mode: 'ta' | 'coupon_only' }[] = [];
+        const results: { success: boolean; mode: 'ta' | 'coupon_only' }[] = [];
 
         for (const doc of eligible) {
             const data = doc.data();
             const email = data.email;
+            if (await isUnsubscribed(email)) continue;
             const lang = (data.lang || 'es') as 'es' | 'en';
             const experienceId = data.experience_id;
 
@@ -78,24 +80,6 @@ export async function GET(request: Request) {
                     taReviewUrl = expData.review_links?.tripadvisor || null;
                 }
             } catch { /* use defaults */ }
-
-            // Ensure THANKYOU40 coupon exists in Firestore (create once, reuse forever)
-            const existingCoupon = await db.collection('discount_coupons').where('code', '==', COUPON_CODE).get();
-            if (existingCoupon.empty) {
-                await db.collection('discount_coupons').add({
-                    code: COUPON_CODE,
-                    discount_type: 'percent',
-                    discount_value: 40,
-                    max_redemptions: 9999,
-                    times_redeemed: 0,
-                    valid_until: '2027-12-31T23:59:59.000Z',
-                    status: 'active',
-                    stripe_coupon_id: 'nOh4AMZw',
-                    stripe_promo_id: 'promo_1TOf2eL7BKrNVx2iE9YPVYkp',
-                    description: '40% off — post-experience review reward',
-                    created_at: new Date().toISOString(),
-                });
-            }
 
             const isEn = lang === 'en';
 
@@ -115,7 +99,7 @@ export async function GET(request: Request) {
                 await doc.ref.update({ review_email_failed: true }).catch(() => { });
             }
 
-            results.push({ email, success, mode: taReviewUrl ? 'ta' : 'coupon_only' });
+            results.push({ success, mode: taReviewUrl ? 'ta' : 'coupon_only' });
         }
 
         await logCronRun('post-experience-email', now.toISOString(), true, {
@@ -126,7 +110,6 @@ export async function GET(request: Request) {
         return NextResponse.json({
             sent: results.filter(r => r.success).length,
             failed: results.filter(r => !r.success).length,
-            results,
         });
 
     } catch (err: any) {
@@ -144,40 +127,12 @@ async function sendReviewWithTAEmail(
     couponCode: string,
     isEn: boolean,
 ): Promise<boolean> {
-    if (!resend) return false;
-    try {
-        const { subject, html } = reviewWithTAEmail(experienceName, taReviewUrl, couponCode, isEn);
-        await resend.emails.send({
-            from: 'StoryHunt <hello@storyhunt.city>',
-            replyTo: 'hello@storyhunt.city',
-            to: email,
-            headers: {
-                'List-Unsubscribe': `<mailto:hello@storyhunt.city?subject=unsubscribe>, <https://storyhunt.city/unsubscribe?email=${encodeURIComponent(email)}>`,
-                'List-Unsubscribe-Post': 'List-Unsubscribe=One-Click',
-            },
-            subject,
-            html,
-        });
-        console.log(`[post-experience-email] TA review email sent to ${email} (coupon ${couponCode})`);
-        return true;
-    } catch (err) {
-        console.error(`[post-experience-email] TA review email failed for ${email}:`, err);
-        return false;
-    }
+    return sendEmail({ to: email, ...reviewWithTAEmail(experienceName, taReviewUrl, couponCode, isEn) });
 }
 
 async function sendReviewEmail(email: string, experienceName: string, couponCode: string, isEn: boolean): Promise<boolean> {
-    if (!resend) return false;
-
-    try {
-        await resend.emails.send({
-            from: 'StoryHunt <hello@storyhunt.city>',
-            replyTo: 'hello@storyhunt.city',
+    return sendEmail({
             to: email,
-            headers: {
-                'List-Unsubscribe': `<mailto:hello@storyhunt.city?subject=unsubscribe>, <https://storyhunt.city/unsubscribe?email=${encodeURIComponent(email)}>`,
-                'List-Unsubscribe-Post': 'List-Unsubscribe=One-Click',
-            },
             subject: isEn
                 ? `How was "${experienceName}"? + 40% off your next hunt`
                 : `¿Cómo fue "${experienceName}"? + 40% off en tu próxima aventura`,
@@ -206,8 +161,8 @@ async function sendReviewEmail(email: string, experienceName: string, couponCode
     </h1>
     <p style="font-size:16px;color:#888;line-height:1.6;margin:0 0 24px;">
         ${isEn
-                ? `You completed <strong style="color:#fff;">${experienceName}</strong>. We'd love to hear what you thought — your feedback helps us make better missions.`
-                : `Completaste <strong style="color:#fff;">${experienceName}</strong>. Nos encantaría saber qué te pareció — tu feedback nos ayuda a crear mejores misiones.`
+                ? `You completed <strong style="color:#fff;">${escapeHtml(experienceName)}</strong>. We'd love to hear what you thought — your feedback helps us make better missions.`
+                : `Completaste <strong style="color:#fff;">${escapeHtml(experienceName)}</strong>. Nos encantaría saber qué te pareció — tu feedback nos ayuda a crear mejores misiones.`
             }
     </p>
 </td></tr>
@@ -257,11 +212,5 @@ async function sendReviewEmail(email: string, experienceName: string, couponCode
 </td></tr>
 </table>
 </body></html>`,
-        });
-        console.log(`[post-experience-email] Review email sent to ${email} with coupon ${couponCode}`);
-        return true;
-    } catch (err) {
-        console.error(`[post-experience-email] Failed to send to ${email}:`, err);
-        return false;
-    }
+    });
 }

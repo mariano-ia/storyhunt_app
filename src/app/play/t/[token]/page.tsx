@@ -1,17 +1,18 @@
 'use client';
 import { useEffect, useState } from 'react';
-import { useParams, useRouter, useSearchParams } from 'next/navigation';
-import type { AccessToken } from '@/lib/types';
+import { useParams, useSearchParams } from 'next/navigation';
+import type { PublicToken } from '@/lib/access';
 import { trackPurchase } from '@/lib/analytics';
 
 // ─── Token-based Player Entry ────────────────────────────────────────────────
 // Two flows:
 //   1. POST-PURCHASE (URL has ?success=1, token is `cs_xxx`):
-//      Show a "thank you / your access is ready" screen with explicit
-//      "Start hunt now" button. Lazy activation is intentionally NOT triggered
-//      until the user clicks Start.
+//      Show a "thank you / your access is ready" screen with an explicit
+//      "Start hunt now" button.
 //   2. EMAIL-LINK (URL has SH-XXXXX token, no success param):
-//      Validate, lazy-activate the 30-day clock, redirect to /play/[id].
+//      Validate and go to /play/[id], which resumes the walk where it was left.
+// Neither starts the 30-day clock: that happens when the customer confirms, in
+// the player, that they are in New York.
 
 const COPY = {
     es: {
@@ -22,9 +23,10 @@ const COPY = {
         invalid: 'Link invalido',
         expired: 'Link expirado',
         used: 'Link ya utilizado',
-        paymentIncomplete: 'El pago no se completo. Intenta nuevamente.',
+        paymentIncomplete: 'El pago no se completó. Intentá nuevamente.',
+        refundedMsg: 'Esta compra fue reembolsada, así que el link ya no está activo.',
         defaultInvalid: 'Este link no es valido o ya no existe.',
-        expiredMsg: 'Este link ha expirado. Tenes 30 dias desde la primera vez que lo abriste.',
+        expiredMsg: 'Este link venció. Dura 30 días desde que empezás la aventura.',
         usedMsg: 'Este link ya fue utilizado el maximo de veces permitidas.',
         missingExperience: 'La experiencia asociada a este link ya no existe.',
         genericError: 'Ocurrio un error al validar tu acceso. Intenta recargar la pagina.',
@@ -51,8 +53,9 @@ const COPY = {
         expired: 'Link expired',
         used: 'Link already used',
         paymentIncomplete: 'Payment did not complete. Please try again.',
+        refundedMsg: 'This purchase was refunded, so the link is no longer active.',
         defaultInvalid: 'This link is not valid or no longer exists.',
-        expiredMsg: 'This link has expired. You have 30 days from the first time you opened it.',
+        expiredMsg: 'This link has expired. It lasts 30 days from the day you start the hunt.',
         usedMsg: 'This link has already been used the maximum number of times.',
         missingExperience: 'The experience linked to this access is no longer available.',
         genericError: 'Something went wrong while validating your access. Try reloading the page.',
@@ -74,9 +77,12 @@ const COPY = {
 
 type Status = 'loading' | 'valid' | 'invalid' | 'expired' | 'used' | 'post_purchase';
 
+// Full page load on purpose: the analytics of the purchase page must not stay
+// alive in the player, whose URL carries the access token.
+const playUrl = (at: PublicToken) => `/play/${at.experience_id}?lang=${at.lang}&token=${at.token}`;
+
 export default function TokenPlayPage() {
     const { token } = useParams() as { token: string };
-    const router = useRouter();
     const searchParams = useSearchParams();
     // Default to English (tourist traffic). Token-stored lang overrides shortly after.
     const initialLang: 'es' | 'en' = searchParams.get('lang') === 'es' ? 'es' : 'en';
@@ -85,7 +91,7 @@ export default function TokenPlayPage() {
     const [lang, setLang] = useState<'es' | 'en'>(initialLang);
     const [status, setStatus] = useState<Status>('loading');
     const [message, setMessage] = useState('');
-    const [accessToken, setAccessToken] = useState<AccessToken | null>(null);
+    const [accessToken, setAccessToken] = useState<PublicToken | null>(null);
     const [startingPoint, setStartingPoint] = useState<string>('');
     const [experienceName, setExperienceName] = useState<string>('');
     const [activating, setActivating] = useState(false);
@@ -106,48 +112,21 @@ export default function TokenPlayPage() {
             });
 
             if (!res.ok) {
-                const data = await res.json();
-                setStatus('invalid');
-                setMessage(res.status === 402 ? COPY[initialLang].paymentIncomplete : (data.error || COPY[initialLang].defaultInvalid));
+                const { code } = await res.json().catch(() => ({ code: '' })) as { code?: string };
+                setStatus(code === 'expired' || code === 'used' ? code : 'invalid');
+                setMessage(
+                    code === 'expired' ? t.expiredMsg
+                        : code === 'used' ? t.usedMsg
+                            : code === 'refunded' ? t.refundedMsg
+                                : code === 'unpaid' ? t.paymentIncomplete
+                                    : code === 'invalid' ? t.defaultInvalid : t.genericError,
+                );
                 return;
             }
 
-            const { access_token: at } = await res.json() as { access_token: AccessToken };
+            const { access_token: at } = await res.json() as { access_token: PublicToken };
             setAccessToken(at);
-
-            const tokenLang: 'es' | 'en' = at.lang === 'en' ? 'en' : 'es';
-            if (tokenLang !== lang) setLang(tokenLang);
-            const tt = COPY[tokenLang];
-
-            if (new Date(at.expires_at) < new Date()) {
-                setStatus('expired');
-                setMessage(tt.expiredMsg);
-                return;
-            }
-
-            if (at.times_used >= at.max_uses) {
-                setStatus('used');
-                setMessage(tt.usedMsg);
-                return;
-            }
-
-            // Auto-resume detection for returning users
-            let fromStep: number | null = null;
-            try {
-                const findRes = await fetch('/api/sessions/find', {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ experience_id: at.experience_id, email: at.email }),
-                });
-                if (findRes.ok) {
-                    const { session } = await findRes.json();
-                    if (session && session.current_step > 0) {
-                        fromStep = session.current_step;
-                    }
-                }
-            } catch {
-                // Non-critical
-            }
+            if (at.lang !== lang) setLang(at.lang);
 
             // Fire client-side Purchase event ONLY on post-purchase entry.
             // Server webhook fires the same event with the same event_id for dedup.
@@ -156,14 +135,11 @@ export default function TokenPlayPage() {
                     at.experience_id,
                     0,
                     token,
-                    { email: at.email, lang: at.lang },
+                    { lang: at.lang },
                 );
             }
 
             // POST-PURCHASE flow: show "Your hunt is ready" screen, don't auto-redirect.
-            // Activation is deferred until user clicks "Start hunt now".
-            // (Note: cs_xxx path in /api/access/verify never activates by design;
-            //  only the SH-xxx path activates, and only the explicit Start button calls it.)
             if (isPostPurchase) {
                 try {
                     const expRes = await fetch('/api/public/experiences');
@@ -179,12 +155,9 @@ export default function TokenPlayPage() {
                 return;
             }
 
-            // EMAIL-LINK flow: token is SH-xxx, lazy activation already happened
-            // server-side via verify(). Redirect into the experience.
+            // EMAIL-LINK flow
             setStatus('valid');
-            const playUrl = `/play/${at.experience_id}?lang=${at.lang}&token=${token}`;
-            router.replace(fromStep !== null ? `${playUrl}&from=${fromStep}` : playUrl);
-
+            window.location.replace(playUrl(at));
         } catch (err) {
             console.error('[token-play] Error:', err);
             setStatus('invalid');
@@ -192,24 +165,10 @@ export default function TokenPlayPage() {
         }
     };
 
-    const handleStartNow = async () => {
+    const handleStartNow = () => {
         if (!accessToken || activating) return;
         setActivating(true);
-        try {
-            // Hit verify with the SH-token explicitly (no skip_activation) — this
-            // triggers lazy activation server-side: activated_at set, expires_at
-            // becomes now + 30d.
-            await fetch('/api/access/verify', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ token: accessToken.token }),
-            });
-        } catch (err) {
-            console.error('[token-play] Activation error:', err);
-            // Continue anyway — /play/[id] will work with the token even if
-            // activation API call hiccupped; the next visit will activate.
-        }
-        router.push(`/play/${accessToken.experience_id}?lang=${accessToken.lang}&token=${accessToken.token}`);
+        window.location.assign(playUrl(accessToken));
     };
 
     return (

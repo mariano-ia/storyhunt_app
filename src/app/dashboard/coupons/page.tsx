@@ -111,22 +111,23 @@ export default function CouponsPage() {
     useEffect(() => { load(); }, []);
 
     const handleCreate = async (data: DiscountCouponFormData) => {
-        // Create coupon in Stripe first, then save to Firestore
+        // Stripe first: a coupon that Stripe doesn't know would never work at checkout.
         try {
             const res = await authFetch('/api/coupons/sync', {
                 method: 'POST',
                 body: JSON.stringify(data),
             });
             const result = await res.json();
+            if (!res.ok) throw new Error(result.error);
 
             await createCoupon({
                 ...data,
                 stripe_coupon_id: result.stripe_coupon_id,
                 stripe_promo_id: result.stripe_promo_id,
             });
-        } catch {
-            // If Stripe sync fails, still create locally
-            await createCoupon(data);
+        } catch (err) {
+            alert(err instanceof Error && err.message ? err.message : 'No se pudo crear el cupón.');
+            return;
         }
         setShowNew(false);
         load();

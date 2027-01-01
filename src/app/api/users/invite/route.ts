@@ -1,98 +1,82 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { verifyAuth, getAdminDb } from '@/lib/firebase-admin';
-import { FieldValue } from 'firebase-admin/firestore';
+import { getAdminAuth, getAdminDb, verifyAuth } from '@/lib/firebase-admin';
+import { escapeHtml, safeUrl } from '@/lib/html';
+import { sendEmail } from '@/lib/mailer';
+import { fail, normalizeEmail, readJson } from '@/lib/request';
 
-const FIREBASE_API_KEY = process.env.NEXT_PUBLIC_FIREBASE_API_KEY!;
-const now = () => new Date().toISOString();
-
-// ─── POST /api/users/invite ──────────────────────────────────────────────────
-// Invites a new admin. Migrated to Admin SDK 2026-05-18: the prior version
-// used client SDK against `admins` which (a) couldn't authenticate server-side
-// and (b) tripped the new closed-rule on admins. Admin SDK bypasses rules.
-//
-// Caller must be in the admins allowlist (enforced by verifyAuth).
-
-export async function POST(req: NextRequest) {
-    const user = await verifyAuth(req);
-    if (!user) return NextResponse.json({ error: 'No autorizado' }, { status: 401 });
-
-    try {
-        const { email } = await req.json() as { email: string };
-
-        if (!email || !email.includes('@')) {
-            return NextResponse.json({ error: 'Email inválido' }, { status: 400 });
-        }
-        const normalized = email.trim().toLowerCase();
-        if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(normalized)) {
-            return NextResponse.json({ error: 'Email inválido' }, { status: 400 });
-        }
-
-        const db = getAdminDb();
-        const existing = await db
-            .collection('admins')
-            .where('email', '==', normalized)
-            .limit(1)
-            .get();
-        if (!existing.empty) {
-            return NextResponse.json({ error: 'Este email ya fue invitado.' }, { status: 409 });
-        }
-
-        const tempPassword = crypto.randomUUID().replace(/-/g, '').slice(0, 20) + 'Aa1!';
-        const createRes = await fetch(
-            `https://identitytoolkit.googleapis.com/v1/accounts:signUp?key=${FIREBASE_API_KEY}`,
-            {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ email: normalized, password: tempPassword, returnSecureToken: false }),
-            }
-        );
-
-        if (!createRes.ok) {
-            const err = await createRes.json();
-            const msg: string = err?.error?.message ?? 'ERROR';
-            if (!msg.includes('EMAIL_EXISTS')) {
-                return NextResponse.json({ error: `Error al crear usuario: ${msg}` }, { status: 400 });
-            }
-        }
-
-        await fetch(
-            `https://identitytoolkit.googleapis.com/v1/accounts:sendOobCode?key=${FIREBASE_API_KEY}`,
-            {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ requestType: 'PASSWORD_RESET', email: normalized }),
-            }
-        );
-
-        await db.collection('admins').add({
-            email: normalized,
-            invited_at: now(),
-            invited_by: user.email,
-            status: 'invited',
-        });
-
-        return NextResponse.json({ success: true });
-
-    } catch (err: unknown) {
-        const message = err instanceof Error ? err.message : 'Error al invitar';
-        console.error('[invite]', err);
-        return NextResponse.json({ error: message }, { status: 500 });
-    }
-}
+// ─── /api/users/invite ───────────────────────────────────────────────────────
+// Manages who can use the dashboard. An admin is a document in `admins` whose
+// id is the Firebase uid. Every method requires being an admin already.
 
 export async function GET(req: NextRequest) {
-    const user = await verifyAuth(req);
-    if (!user) return NextResponse.json({ error: 'No autorizado' }, { status: 401 });
+    if (!(await verifyAuth(req))) return fail(401, 'No autorizado');
+    const snap = await getAdminDb().collection('admins').get();
+    const admins = snap.docs.map(d => {
+        const { email, status, invited_at } = d.data();
+        return { id: d.id, email, status, invited_at };
+    });
+    return NextResponse.json({ admins }, { headers: { 'Cache-Control': 'private, no-store' } });
+}
+
+export async function POST(req: NextRequest) {
+    const inviter = await verifyAuth(req);
+    if (!inviter) return fail(401, 'No autorizado');
+
+    const email = normalizeEmail((await readJson(req, 1_024))?.email);
+    if (!email) return fail(400, 'Email inválido');
 
     try {
-        const snap = await getAdminDb().collection('admins').get();
-        const admins = snap.docs.map(d => ({ id: d.id, ...d.data() }));
-        return NextResponse.json({ admins });
-    } catch (err: unknown) {
-        const message = err instanceof Error ? err.message : 'Error';
-        return NextResponse.json({ error: message }, { status: 500 });
+        const auth = getAdminAuth();
+        const existing = await auth.getUserByEmail(email).catch(() => null);
+        const uid = existing?.uid ?? (await auth.createUser({ email })).uid;
+
+        const ref = getAdminDb().collection('admins').doc(uid);
+        if ((await ref.get()).exists) return fail(409, 'Esa persona ya tiene acceso.');
+        // Someone could have registered this address before being invited: a
+        // password we didn't set must not open the dashboard.
+        if (existing) {
+            await auth.updateUser(uid, { disabled: false, password: crypto.randomUUID() + crypto.randomUUID() });
+            await auth.revokeRefreshTokens(uid);
+        }
+
+        const link = await auth.generatePasswordResetLink(email);
+        await ref.set({ email, status: 'invited', invited_at: new Date().toISOString(), invited_by: inviter.uid });
+
+        const sent = await sendEmail({
+            to: email,
+            unsubscribe: false,
+            subject: 'Acceso al panel de StoryHunt',
+            html: `
+                <div style="font-family:sans-serif;max-width:480px;margin:0 auto;padding:24px;line-height:1.6">
+                    <p>${escapeHtml(inviter.email)} te dio acceso al panel de StoryHunt.</p>
+                    <p><a href="${safeUrl(link)}" style="display:inline-block;background:#7C3AED;color:#fff;padding:12px 24px;border-radius:8px;text-decoration:none">Elegir mi contraseña</a></p>
+                    <p>Después entrá en <a href="https://storyhunt-app.vercel.app/login">storyhunt-app.vercel.app/login</a>.</p>
+                    <p style="color:#666;font-size:13px">Si no esperabas este email, ignoralo.</p>
+                </div>`,
+        });
+        if (!sent) return fail(502, 'La persona quedó habilitada, pero no se pudo enviar el email. Pedile que use "olvidé mi contraseña".');
+        return NextResponse.json({ success: true });
+    } catch (err) {
+        console.error('[users/invite]', err);
+        return fail(500, 'No se pudo enviar la invitación.');
     }
 }
 
-// Suppress unused import warning for FieldValue (kept for potential future use).
-void FieldValue;
+export async function DELETE(req: NextRequest) {
+    const admin = await verifyAuth(req);
+    if (!admin) return fail(401, 'No autorizado');
+
+    const uid = (await readJson(req, 1_024))?.uid;
+    if (typeof uid !== 'string' || !/^[A-Za-z0-9]{1,128}$/.test(uid)) return fail(400, 'Usuario inválido');
+    if (uid === admin.uid) return fail(400, 'No podés quitarte el acceso a vos mismo.');
+
+    try {
+        await getAdminDb().collection('admins').doc(uid).delete();
+        await getAdminAuth().updateUser(uid, { disabled: true }).catch(() => { /* account already gone */ });
+        await getAdminAuth().revokeRefreshTokens(uid).catch(() => { });
+        return NextResponse.json({ success: true });
+    } catch (err) {
+        console.error('[users/revoke]', err);
+        return fail(500, 'No se pudo quitar el acceso.');
+    }
+}

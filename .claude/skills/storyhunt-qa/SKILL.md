@@ -33,7 +33,7 @@ Confirm with the user:
 
 ## Prerequisites (verify before starting)
 
-- [ ] `CRON_SECRET` available locally (`.env.local`) — needed for `/api/debug/*` endpoints
+- [ ] `CRON_SECRET` available locally (`.env.local`) — needed for `/api/ops/reconcile`
 - [ ] `STRIPE_SECRET_KEY` available locally — needed for Stripe API queries
 - [ ] The deployed site `https://storyhunt-app.vercel.app` responds to `/api/public/experiences` with 200
 - [ ] Current git branch is clean or has expected changes
@@ -143,12 +143,12 @@ Purpose: confirm the deployed runtime has what it needs.
 Read `.env.local.example`. For every variable listed, verify:
 - Present in `.env.local` (locally)
 - Present in Vercel env vars — no direct API access, but test by hitting an endpoint that uses it:
-  - `FIREBASE_SERVICE_ACCOUNT_KEY` → hit `/api/debug/reconcile?secret=...&days=1`, expect 200 with counts
+  - `FIREBASE_SERVICE_ACCOUNT_KEY` → hit `/api/ops/reconcile?days=1` (Bearer CRON_SECRET), expect 200 with counts
   - `STRIPE_SECRET_KEY` → hit Stripe API from local with the key, expect 200
   - `OPENAI_API_KEY` → check recent `interactions` collection writes exist
   - `RESEND_API_KEY` → check welcome_email_sent flags on recent contacts
-  - `META_ADS_ACCESS_TOKEN` → hit `/api/debug/geo?secret=...`, expect 200
-  - `CRON_SECRET` → hit any `/api/debug/*` endpoint, expect 200 (403 means wrong secret)
+  - `META_ADS_TOKEN` → open `/dashboard/campaigns`, expect data
+  - `CRON_SECRET` → `/api/ops/reconcile`, expect 200 (401 means wrong secret)
   - `STRIPE_WEBHOOK_SECRET` → no direct test, but verify Stripe webhook delivery in phase 4
 
 ### 2.2 firestore.rules deployment status
@@ -172,14 +172,11 @@ Confirm each cron entry:
 - Points to an existing route
 - The route checks `CRON_SECRET` via Authorization header
 
-Expected crons:
-- `/api/cron/publish-instagram` — Mon-Fri 11:15 AM NYC
-- `/api/cron/post-experience-email` — Daily 10 AM NYC
-- `/api/cron/nurturing` — Daily 10:30 AM NYC
-- `/api/cron/campaign-report` — Daily 9 AM NYC
+Expected crons while the project is paused (see CLAUDE.md): only `/api/cron/security-watch`, daily.
+The other `/api/cron/*` routes exist but must NOT be scheduled.
 
 Any cron in vercel.json without a corresponding route = 🔴 RED.
-Any route matching `/api/cron/*` not in vercel.json = 🟡 YELLOW.
+Any other cron scheduled while paused = 🔴 RED.
 
 ### 2.4 Stripe webhook URL
 
@@ -224,10 +221,10 @@ Then do it again with `lang: "es"` and verify the resulting Stripe session has t
 ```
 curl -s -X POST https://storyhunt-app.vercel.app/api/access/verify \
   -H "Content-Type: application/json" \
-  -d '{"token":"SH-NONEXISTENT"}'
+  -d '{"token":"SH-AAAAAAAA"}'
 ```
 
-Expected: 404 with `{error: "Token not found"}`. If 500 = 🔴 RED (route or Admin SDK broken).
+Expected: 404 with `code: "invalid"`. If 500 = 🔴 RED (route or Admin SDK broken).
 
 ### 3.4 Contacts endpoint
 
@@ -244,11 +241,18 @@ Expected: 200 with `{success: true}`. Then verify the row appears in Firestore (
 ### 3.5 Diagnostic endpoints
 
 ```
-curl -s "https://storyhunt-app.vercel.app/api/debug/reconcile?secret=${CRON_SECRET}&days=7"
-curl -s "https://storyhunt-app.vercel.app/api/debug/geo?secret=${CRON_SECRET}&date_preset=last_7d"
+curl -s -H "Authorization: Bearer ${CRON_SECRET}" "https://storyhunt-app.vercel.app/api/ops/reconcile?days=7"
 ```
 
-Both must return 200 with valid JSON. Any 403 = secret mismatch (not necessarily broken but blocks QA). 500 = 🔴 RED.
+Must return 200 with valid JSON. 401 = secret mismatch (not necessarily broken but blocks QA). 500 = 🔴 RED.
+
+### 3.5b Attacks
+
+```
+node scripts/security-check.mjs
+```
+
+Every line must be ✓. Any ✗ = 🔴 RED: stop and fix before anything else.
 
 ### 3.6 Landing pages render
 
@@ -280,7 +284,7 @@ Purpose: simulate a real user going through the entire journey and verify EVERY 
 ### 4.1 Lead magnet submission
 
 1. POST to `/api/contacts` with `{email: "qa-e2e-${timestamp}@storyhunt-qa.test", source: "qa-e2e-secrets"}`
-2. Hit `/api/debug/reconcile?days=1` and confirm:
+2. Hit `/api/ops/reconcile?days=1` and confirm:
    - The contact exists in `contacts` collection
    - `welcome_sent: true` flag is set
 3. Verify Resend dashboard (manual — provide user with link) that the welcome email went out
@@ -293,7 +297,7 @@ Any missing side effect = 🟡 YELLOW (something in the chain is flaky) or 🔴 
 1. POST to `/api/checkout` with a real experience and `lang: en`
 2. Grab the session URL, extract session ID (`cs_...`)
 3. Use Stripe test card `4242 4242 4242 4242` in the Checkout page (manual step unless automated with Playwright)
-4. Hit `/api/debug/reconcile?days=1` and confirm:
+4. Hit `/api/ops/reconcile?days=1` and confirm:
    - A row in `sales` with that session_id
    - A row in `access_tokens` with that session_id
    - The access token has `times_used: 0` and `status: active`
@@ -306,7 +310,7 @@ Any missing side effect = 🟡 YELLOW (something in the chain is flaky) or 🔴 
 1. Hit `/play/t/{cs_session_id}` — verify the page loads without error
 2. Confirm it redirects to `/play/{experience_id}?token=SH-...&lang=en`
 3. On the player page, send one message to progress through the story
-4. Hit `/api/debug/reconcile?days=1` and confirm:
+4. Hit `/api/ops/reconcile?days=1` and confirm:
    - A row in `user_sessions` with `status: in_progress`
    - `times_used: 1` on the access token
    - A row in `interactions` if the first step was interactive
@@ -324,7 +328,7 @@ Either case failing open = 🔴 RED (massive exposure — free play of paid cont
 
 ### 4.5 Cleanup
 
-Delete the test contact, sale, access token, and user_session created in 4.1–4.3 via `/api/debug/cleanup-qa-test` (if it exists) OR list them in the final report for manual deletion.
+Delete the test contact, sale, access token, and user_session created in 4.1–4.3 with the Admin SDK (`scripts/_admin.mjs`) OR list them in the final report for manual deletion.
 
 ---
 
@@ -335,17 +339,16 @@ Purpose: catch orphans, dangling records, and counter drift that suggest silent 
 ### 5.1 Sales vs sessions
 
 ```
-curl -s "https://storyhunt-app.vercel.app/api/debug/reconcile?secret=${CRON_SECRET}&days=14"
+curl -s -H "Authorization: Bearer ${CRON_SECRET}" "https://storyhunt-app.vercel.app/api/ops/reconcile?days=14"
 ```
 
-Check `sales_without_matching_session`:
-- 0 = 🟢 GREEN
-- 1-3 = 🟡 YELLOW (investigate — may be legitimate no-show buyers)
-- 4+ in the last 14 days = 🔴 RED (session tracking likely broken)
+Check `sales_without_token` (someone paid and has no access) and `tokens_without_email_sent` (never got the link):
+- both empty = 🟢 GREEN
+- anything in either list = 🔴 RED
 
 ### 5.2 Access tokens without usage
 
-Check `unused_access_tokens`:
+Check `tokens_never_used` against `counts.access_tokens`:
 - >50% unused in last 14 days = 🟡 YELLOW (buyers aren't using their tickets — email deliverability issue? UX issue?)
 - >80% unused = 🔴 RED (something is preventing play)
 
@@ -367,7 +370,7 @@ Vercel logs can't be queried without a token, but we can infer errors from 500 r
 
 ### 6.2 Cron execution history
 
-Query each cron endpoint's last successful execution timestamp. Most crons write a log marker. If `/api/cron/nurturing` hasn't run in >36h, 🔴 RED.
+Query each cron endpoint's last successful execution timestamp. Every cron writes to `cron_runs`. If `security-watch` hasn't run in >36h, 🔴 RED.
 
 ### 6.3 Pixel fire rate
 
@@ -379,11 +382,9 @@ For each landing, verify the Meta Pixel loads and the `PageView` event fires. Us
 
 Purpose: confirm Meta isn't leaking impressions to unintended geos (the 43%-to-Canada incident from 2026-04-15).
 
-```
-curl -s "https://storyhunt-app.vercel.app/api/debug/geo?secret=${CRON_SECRET}&date_preset=last_7d"
-```
+Read the breakdown by country of the last 7 days from Meta Ads Manager (or the Meta Ads connector).
 
-For each campaign, compare actual `by_country` breakdown against the intended targeting (read from `/api/debug/setup-geo-test?dry_run=1` to see current targeting spec).
+For each campaign, compare it against the intended targeting of its ad sets.
 
 Rules:
 - Ad set says US only → US should be >90% of impressions, any non-US >5% = 🟡 YELLOW, >15% = 🔴 RED

@@ -3,6 +3,7 @@ import { useEffect, useRef, useState } from 'react';
 import { useParams, useRouter, useSearchParams } from 'next/navigation';
 import { ArrowLeft, ArrowUp, RotateCcw, AlertTriangle, BookOpen, Zap, CheckCircle } from 'lucide-react';
 import { getExperience, getSteps, getScenes } from '@/lib/firestore';
+import { authFetch } from '@/lib/api';
 import type { Experience, Step, Scene, PreviewMessage } from '@/lib/types';
 
 import { renderMessage } from '@/lib/renderMessage';
@@ -316,10 +317,9 @@ export default function ExperiencePreview() {
         setSending(true);
 
         try {
-            const res = await fetch(`/api/experiences/${id}/preview`, {
+            const res = await authFetch(`/api/experiences/${id}/preview`, {
                 method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ userMessage: userMsg.content, stepIndex, stepId: steps[stepIndex]?.id }),
+                body: JSON.stringify({ userMessage: userMsg.content, stepIndex, stepId: steps[stepIndex]?.id, lang: 'es' }),
             });
             const data = await res.json();
 

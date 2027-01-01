@@ -40,17 +40,8 @@ function verifyQueryToken(req: NextRequest, secret: string): boolean {
     return crypto.timingSafeEqual(a, b);
 }
 
-async function isFirstTimeEvent(eventId: string): Promise<boolean> {
-    try {
-        await getAdminDb().collection('bokun_events').doc(eventId).create({
-            received_at: FieldValue.serverTimestamp(),
-        });
-        return true;
-    } catch (err) {
-        void err;
-        return false;
-    }
-}
+const eventRef = (eventType: string, bookingId: string) => getAdminDb().collection('bokun_events')
+    .doc(`${eventType || 'unknown'}:${bookingId}`.replace(/[^A-Za-z0-9:_.-]/g, '_').slice(0, 300));
 
 interface BokunPayload {
     id?: string | number;
@@ -165,24 +156,26 @@ export async function POST(req: NextRequest) {
         return NextResponse.json({ received: true, skipped: 'missing_booking_id' });
     }
 
-    // Idempotency: dedup by `<eventType>:<bookingId>` so a confirm + later
-    // cancel for the same booking don't collide on the same doc id.
-    const eventDocId = `${eventType || 'unknown'}:${bookingId}`;
-    if (!(await isFirstTimeEvent(eventDocId))) {
-        console.log(`[bokun/webhook] Duplicate event ${eventDocId} — skip`);
+    // Events are recorded AFTER they were handled: if something fails we answer
+    // 500 and Bokun's retry gets another chance. Provisioning is idempotent per
+    // booking, so a repeated or simultaneous event cannot create a second access.
+    const event = eventRef(eventType, bookingId);
+    if ((await event.get()).exists) {
         return NextResponse.json({ received: true, duplicate: true });
     }
+    const markHandled = () => event.set({ received_at: FieldValue.serverTimestamp() });
 
     // ─── Cancellation / refund ───────────────────────────────────────────────
     if (CANCELLED_EVENTS.has(eventType)) {
         try {
             const result = await markAccessRefunded({ bokun_booking_id: bookingId });
+            await markHandled();
             await logRun({ event_type: eventType, ok: true, booking_id: bookingId });
             return NextResponse.json({ received: true, ...result });
         } catch (err) {
             console.error('[bokun/webhook] cancellation handling failed:', err);
             await logRun({ event_type: eventType, ok: false, error: String(err), booking_id: bookingId });
-            return NextResponse.json({ received: true, error: 'cancellation_failed' });
+            return NextResponse.json({ error: 'cancellation_failed' }, { status: 500 });
         }
     }
 
@@ -226,13 +219,6 @@ export async function POST(req: NextRequest) {
         const lang = resolveLang(payload);
         const source = resolveSource(payload);
 
-        // Belt-and-suspenders: skip if sale row already exists for this Bokun booking.
-        const existing = await db.collection('sales').where('bokun_booking_id', '==', bookingId).limit(1).get();
-        if (!existing.empty) {
-            console.log(`[bokun/webhook] Sale already exists for booking ${bookingId} — skip`);
-            return NextResponse.json({ received: true, duplicate: true });
-        }
-
         try {
             const result = await provisionAccess({
                 email,
@@ -246,12 +232,13 @@ export async function POST(req: NextRequest) {
                 coupon_code: payload.couponCode || payload.discountCode || null,
             });
             console.log(`[bokun/webhook] Provisioned access for booking ${bookingId} → token ${result.token.slice(0, 5)}***`);
+            await markHandled();
             await logRun({ event_type: eventType, ok: true, booking_id: bookingId });
-            return NextResponse.json({ received: true, token: result.token });
+            return NextResponse.json({ received: true, duplicate: !result.created });
         } catch (err) {
             console.error('[bokun/webhook] 🚨 Error processing booking:', err);
             await logRun({ event_type: eventType, ok: false, error: String(err), booking_id: bookingId });
-            return NextResponse.json({ received: true, error: 'processing_failed' });
+            return NextResponse.json({ error: 'processing_failed' }, { status: 500 });
         }
     }
 

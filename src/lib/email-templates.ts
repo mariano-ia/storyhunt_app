@@ -1,6 +1,8 @@
 // ─── Shared email templates for StoryHunt nurturing cycle ───────────────────
 // All emails use the same dark cyberpunk shell (Courier New, #050505 bg, red/cyan accents)
 
+import { escapeHtml, safeUrl } from './html';
+
 // ─── Email Shell ────────────────────────────────────────────────────────────
 
 function emailShell(content: string): string {
@@ -54,7 +56,7 @@ function paragraphRow(text: string, padding = '0 40px 24px'): string {
 
 function ctaRow(url: string, label: string): string {
     return `<tr><td style="padding:8px 40px 32px;">
-    <a href="${url}" style="display:inline-block;background:#ff0033;color:#fff;padding:16px 32px;text-decoration:none;font-weight:700;font-size:16px;letter-spacing:0.08em;border-radius:4px;font-family:'Courier New',monospace;">${label}</a>
+    <a href="${safeUrl(url)}" style="display:inline-block;background:#ff0033;color:#fff;padding:16px 32px;text-decoration:none;font-weight:700;font-size:16px;letter-spacing:0.08em;border-radius:4px;font-family:'Courier New',monospace;">${label}</a>
 </td></tr>`;
 }
 
@@ -186,8 +188,8 @@ export function missionPendingEmail(experienceName: string, playUrl: string, day
 ${statusRow('MISSION_PENDING // AWAITING_AGENT')}
 ${headingRow(isEn ? 'You unlocked a mission.' : 'Desbloqueaste una misión.')}
 ${paragraphRow(isEn
-    ? `You have access to <strong style="color:#fff;">${experienceName}</strong> but haven't started yet. Your access expires in <strong style="color:#ff0033;">${daysLeft} days</strong>.`
-    : `Tenés acceso a <strong style="color:#fff;">${experienceName}</strong> pero todavía no empezaste. Tu acceso expira en <strong style="color:#ff0033;">${daysLeft} días</strong>.`
+    ? `You have access to <strong style="color:#fff;">${escapeHtml(experienceName)}</strong> but haven't started yet. Your access expires in <strong style="color:#ff0033;">${daysLeft} days</strong>.`
+    : `Tenés acceso a <strong style="color:#fff;">${escapeHtml(experienceName)}</strong> pero todavía no empezaste. Tu acceso expira en <strong style="color:#ff0033;">${daysLeft} días</strong>.`
 )}
 
 <tr><td style="padding:0 40px 24px;">
@@ -226,8 +228,8 @@ export function reviewWithTAEmail(
 ${statusRow('MISSION_COMPLETE // DEBRIEF_REQUESTED')}
 ${headingRow(isEn ? 'How was your hunt?' : '¿Cómo fue tu aventura?')}
 ${paragraphRow(isEn
-    ? `You just finished <strong style="color:#fff;">${experienceName}</strong>. Two quick things before you go.`
-    : `Recién terminaste <strong style="color:#fff;">${experienceName}</strong>. Dos cosas rápidas antes de irte.`
+    ? `You just finished <strong style="color:#fff;">${escapeHtml(experienceName)}</strong>. Two quick things before you go.`
+    : `Recién terminaste <strong style="color:#fff;">${escapeHtml(experienceName)}</strong>. Dos cosas rápidas antes de irte.`
 )}
 
 <tr><td style="padding:0 40px 16px;">
@@ -239,7 +241,7 @@ ${paragraphRow(isEn
                 : 'Dejá una review en TripAdvisor &mdash; te lleva 60 segundos y ayuda a otros viajeros a encontrarnos.'
             }
         </p>
-        <a href="${taReviewUrl}" style="display:inline-block;background:#00d2ff;color:#000;padding:14px 28px;text-decoration:none;font-weight:700;font-size:14px;letter-spacing:0.08em;border-radius:4px;font-family:'Courier New',monospace;">
+        <a href="${safeUrl(taReviewUrl)}" style="display:inline-block;background:#00d2ff;color:#000;padding:14px 28px;text-decoration:none;font-weight:700;font-size:14px;letter-spacing:0.08em;border-radius:4px;font-family:'Courier New',monospace;">
             ${isEn ? 'WRITE_TRIPADVISOR_REVIEW' : 'ESCRIBIR_REVIEW_EN_TA'}
         </a>
     </div>

@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { callLLM, type LLMOptions } from '@/lib/llm';
-import { getExperience, getSteps } from '@/lib/firestore';
+import { getExperienceBundle } from '@/lib/experience-data';
 import { verifyAuth, adminUpdateExperience, adminUpdateStep, adminSaveInteraction as saveInteraction } from '@/lib/firebase-admin';
 
 // ─── POST /api/experiences/publish ───────────────────────────────────────────
@@ -53,14 +53,15 @@ export async function POST(req: NextRequest) {
         const apiKey = process.env.OPENAI_API_KEY || '';
         if (!apiKey) return NextResponse.json({ error: 'OPENAI_API_KEY no configurada' }, { status: 500 });
 
-        const experience = await getExperience(experience_id);
-        if (!experience) return NextResponse.json({ error: 'Experiencia no encontrada' }, { status: 404 });
+        const bundle = await getExperienceBundle(experience_id, true);
+        if (!bundle) return NextResponse.json({ error: 'Experiencia no encontrada' }, { status: 404 });
 
+        const { experience } = bundle;
         const exp = experience as unknown as Record<string, unknown>;
 
         // Steps in a fully deterministic order (order, then id) so the offset/limit
         // slice is identical on every request even when `order` values collide.
-        const steps = (await getSteps(experience_id))
+        const steps = bundle.steps
             .slice()
             .sort((a, b) => ((a.order || 0) - (b.order || 0)) || a.id.localeCompare(b.id));
 

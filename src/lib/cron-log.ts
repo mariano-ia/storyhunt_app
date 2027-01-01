@@ -1,13 +1,13 @@
 import { getAdminDb } from '@/lib/firebase-admin';
 import { FieldValue } from 'firebase-admin/firestore';
-import { Resend } from 'resend';
+import { escapeHtml } from '@/lib/html';
+import { alertAdmins } from '@/lib/mailer';
 
 // Shared cron observability. Before 2026-08-27 only abandon-stale-sessions
 // wrote cron_runs rows — it then failed silently for 101 straight days.
 // Every cron logs here, and the two daily crons cross-monitor each other so a
 // dead or failing cron pages within 48h instead of never.
 
-const ALERT_TO = process.env.NOTIFICATION_EMAIL || 'marianonoceti@gmail.com';
 const STALE_CRON_HOURS = 48;
 const ALERT_COOLDOWN_HOURS = 48;
 
@@ -75,16 +75,13 @@ export async function checkCronHealth(watch: string[]) {
         });
         if (toAlert.length === 0) return;
 
-        if (process.env.RESEND_API_KEY) {
-            const resend = new Resend(process.env.RESEND_API_KEY);
-            await resend.emails.send({
-                from: 'StoryHunt Ops <hello@storyhunt.city>',
-                to: ALERT_TO,
-                subject: `[CRON ALERT] ${toAlert.length} cron(s) con problemas`,
-                html: `<p>Detección automática de crons caídos o fallando:</p><ul>${toAlert.map(p => `<li>${p}</li>`).join('')}</ul><p>Ver colección cron_runs en Firestore. — cron-health, storyhunt-app</p>`,
-            });
-        } else {
-            console.error('[cron-health] problems but no RESEND_API_KEY:', toAlert);
+        const sent = await alertAdmins(
+            `[CRON ALERT] ${toAlert.length} cron(s) con problemas`,
+            `<p>Detección automática de crons caídos o fallando:</p><ul>${toAlert.map(p => `<li>${escapeHtml(p)}</li>`).join('')}</ul><p>Ver colección cron_runs en Firestore. — cron-health, storyhunt-app</p>`,
+        );
+        if (!sent) {
+            console.error('[cron-health] could not send the alert:', toAlert);
+            return;
         }
 
         const updated = { ...lastAlerts };

@@ -1,4 +1,5 @@
 import { NextResponse } from 'next/server';
+import { rejectUnlessCron } from '@/lib/cron-auth';
 
 const IG_ACCOUNT_ID = '17841444079999050';
 const ACCESS_TOKEN = process.env.INSTAGRAM_ACCESS_TOKEN || '';
@@ -7,7 +8,6 @@ const GITHUB_REPO = 'mariano-ia/storyhuntweb';
 const CALENDAR_PATH = 'social-calendar.json';
 const CALENDAR_URL = `https://raw.githubusercontent.com/${GITHUB_REPO}/main/${CALENDAR_PATH}`;
 const GITHUB_RAW = `https://raw.githubusercontent.com/${GITHUB_REPO}/main`;
-const CRON_SECRET = process.env.CRON_SECRET || '';
 
 // Caption templates by content_type
 const CAPTIONS: Record<string, (topic: string, location: string) => string> = {
@@ -138,10 +138,8 @@ async function publishPost(post: CalendarPost): Promise<{ success: boolean; post
 
 export async function GET(request: Request) {
     // Verify cron secret (Vercel sends this header)
-    const authHeader = request.headers.get('authorization');
-    if (CRON_SECRET && authHeader !== `Bearer ${CRON_SECRET}`) {
-        return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
-    }
+    const rejected = rejectUnlessCron(request);
+    if (rejected) return rejected;
 
     if (!ACCESS_TOKEN) {
         return NextResponse.json({ error: 'INSTAGRAM_ACCESS_TOKEN not configured' }, { status: 500 });

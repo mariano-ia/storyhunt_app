@@ -3,7 +3,7 @@
 import { useEffect } from 'react';
 import posthog from 'posthog-js';
 
-export default function PostHogProvider({ children }: { children: React.ReactNode }) {
+export default function PostHogProvider() {
     useEffect(() => {
         const key = process.env.NEXT_PUBLIC_POSTHOG_KEY;
         if (!key || posthog.__loaded) return;
@@ -22,5 +22,5 @@ export default function PostHogProvider({ children }: { children: React.ReactNod
         });
     }, []);
 
-    return <>{children}</>;
+    return null;
 }

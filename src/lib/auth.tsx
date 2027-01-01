@@ -1,12 +1,22 @@
 'use client';
 import { createContext, useContext, useEffect, useState } from 'react';
 import {
-    getAuth, onAuthStateChanged, signInWithEmailAndPassword,
-    signOut, User, Auth,
+    browserLocalPersistence, getAuth, indexedDBLocalPersistence, initializeAuth,
+    onAuthStateChanged, signInWithEmailAndPassword, signOut, User, Auth,
 } from 'firebase/auth';
 import app from './firebase';
 
-const auth: Auth = getAuth(app);
+// Only email + password is used. Leaving out the popup/redirect sign-in support
+// keeps Firebase from loading Google scripts into every page.
+function createAuth(): Auth {
+    try {
+        return initializeAuth(app, { persistence: [indexedDBLocalPersistence, browserLocalPersistence] });
+    } catch {
+        return getAuth(app); // already initialized (hot reload)
+    }
+}
+
+const auth: Auth = createAuth();
 
 interface AuthContextType {
     user: User | null;

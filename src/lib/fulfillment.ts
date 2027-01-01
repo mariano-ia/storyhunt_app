@@ -8,10 +8,11 @@
 // of truth for what a "successful purchase" means in our system.
 
 import crypto from 'crypto';
-import { Resend } from 'resend';
-import { FieldValue } from 'firebase-admin/firestore';
 import { getAdminDb } from './firebase-admin';
 import { trackServer } from './analytics-server';
+import { escapeHtml } from './html';
+import { sendEmail } from './mailer';
+import type { AccessToken, DiscountCoupon } from './types';
 
 export type FulfillmentSource =
     | 'direct'
@@ -20,41 +21,26 @@ export type FulfillmentSource =
     | 'bokun_gyg'
     | 'bokun_direct';
 
-// Crockford base32 (no I/L/O/U) — 32 chars × 8 positions = 40 bits entropy.
+// 32 chars (no 0/O/1/I) x 12 positions = 60 bits of entropy.
 const TOKEN_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 
 export function generateAccessToken(): string {
-    const bytes = crypto.randomBytes(8);
-    let token = 'SH-';
-    for (let i = 0; i < 8; i++) {
-        token += TOKEN_ALPHABET[bytes[i] % TOKEN_ALPHABET.length];
-    }
-    return token;
+    const bytes = crypto.randomBytes(12);
+    return 'SH-' + Array.from(bytes, b => TOKEN_ALPHABET[b % TOKEN_ALPHABET.length]).join('');
 }
 
-const resend = process.env.RESEND_API_KEY ? new Resend(process.env.RESEND_API_KEY) : null;
-
-export async function sendAccessEmail(
+async function sendAccessEmail(
     email: string,
     token: string,
     experienceName: string,
     lang: 'es' | 'en',
     startingPoint?: string,
-): Promise<void> {
-    if (!resend) return;
-
+): Promise<boolean> {
     const playUrl = `https://storyhunt.city/play/t/${token}`;
     const isEn = lang === 'en';
 
-    try {
-        await resend.emails.send({
-            from: 'StoryHunt <hello@storyhunt.city>',
-            replyTo: 'hello@storyhunt.city',
+    return sendEmail({
             to: email,
-            headers: {
-                'List-Unsubscribe': `<mailto:hello@storyhunt.city?subject=unsubscribe>, <https://storyhunt.city/unsubscribe?email=${encodeURIComponent(email)}>`,
-                'List-Unsubscribe-Post': 'List-Unsubscribe=One-Click',
-            },
             subject: isEn
                 ? `[StoryHunt] Your hunt is ready — ${experienceName}`
                 : `[StoryHunt] Tu aventura está lista — ${experienceName}`,
@@ -80,8 +66,8 @@ export async function sendAccessEmail(
     </h1>
     <p style="font-size:16px;color:#888;line-height:1.6;margin:0 0 24px;">
         ${isEn
-            ? `You now have access to <strong style="color:#fff;">${experienceName}</strong>. Open the link below on your phone when you're ready to start walking.`
-            : `Ya tenés acceso a <strong style="color:#fff;">${experienceName}</strong>. Abrí el link de abajo desde tu teléfono cuando estés listo para salir a caminar.`
+            ? `You now have access to <strong style="color:#fff;">${escapeHtml(experienceName)}</strong>. Open the link below on your phone when you're ready to start walking.`
+            : `Ya tenés acceso a <strong style="color:#fff;">${escapeHtml(experienceName)}</strong>. Abrí el link de abajo desde tu teléfono cuando estés listo para salir a caminar.`
         }
     </p>
 </td></tr>
@@ -90,7 +76,7 @@ ${startingPoint ? `
 <tr><td style="padding:0 40px 16px;">
     <div style="background:rgba(255,0,51,0.08);border:1px solid rgba(255,0,51,0.25);border-radius:8px;padding:12px 16px;">
         <div style="font-size:11px;color:#ff0033;letter-spacing:0.15em;margin-bottom:4px;">${isEn ? 'MEET_POINT' : 'PUNTO_DE_INICIO'}</div>
-        <div style="font-size:16px;color:#fff;font-weight:600;">${startingPoint}</div>
+        <div style="font-size:16px;color:#fff;font-weight:600;">${escapeHtml(startingPoint)}</div>
         <div style="font-size:12px;color:#666;margin-top:4px;">${isEn ? 'Be there before you tap START' : 'Estando ahí, tocá COMENZAR'}</div>
     </div>
 </td></tr>
@@ -116,8 +102,8 @@ ${startingPoint ? `
         <div style="font-size:11px;color:#00d2ff;letter-spacing:0.15em;margin-bottom:6px;">${isEn ? 'COMING_TO_NYC_SOON?' : '¿VIAJÁS_PRONTO_A_NYC?'}</div>
         <div style="font-size:13px;color:#aaa;line-height:1.6;">
             ${isEn
-                ? 'Save this link for your trip. Your <strong style="color:#fff;">30-day clock starts the first time you open it on your phone</strong> — not before.'
-                : 'Guardá este link para tu viaje. <strong style="color:#fff;">Los 30 días arrancan recién cuando abras el link por primera vez en tu celular</strong> — no antes.'
+                ? 'Save this link for your trip. Your <strong style="color:#fff;">30-day clock starts when you begin the hunt in New York</strong> — not before.'
+                : 'Guardá este link para tu viaje. <strong style="color:#fff;">Los 30 días arrancan recién cuando empieces la aventura en Nueva York</strong> — no antes.'
             }
         </div>
     </div>
@@ -136,11 +122,7 @@ ${startingPoint ? `
 </td></tr>
 </table>
 </body></html>`,
-        });
-        console.log(`[fulfillment] Access email sent to ${email}`);
-    } catch (err) {
-        console.error('[fulfillment] Failed to send access email:', err);
-    }
+    });
 }
 
 export interface ProvisionAccessArgs {
@@ -177,124 +159,130 @@ export interface ProvisionAccessArgs {
 export interface ProvisionAccessResult {
     token: string;
     access_token_id: string;
-    sale_id: string;
+    /** false when this purchase had already been fulfilled. */
+    created: boolean;
 }
 
+// The Stripe webhook, its retries and the post-purchase page can all ask to
+// fulfill the same purchase at the same moment. Token and sale use an id
+// derived from the purchase and are written in one transaction, so a purchase
+// yields exactly one token, one sale, one coupon redemption and one email.
 export async function provisionAccess(args: ProvisionAccessArgs): Promise<ProvisionAccessResult> {
     const db = getAdminDb();
     const nowIso = new Date().toISOString();
-    const expiresAt = new Date(Date.now() + 365 * 24 * 60 * 60 * 1000).toISOString();
+    const [keyName, keyValue] = args.stripe_session_id
+        ? ['stripe_session_id', args.stripe_session_id]
+        : ['bokun_booking_id', args.bokun_booking_id];
+    if (!keyValue) throw new Error('provisionAccess needs a stripe_session_id or bokun_booking_id');
 
-    const token = generateAccessToken();
+    const docId = `${keyName === 'stripe_session_id' ? 'stripe' : 'bokun'}_${keyValue.replace(/[^A-Za-z0-9_-]/g, '_')}`;
+    const tokenRef = db.collection('access_tokens').doc(docId);
+    const saleRef = db.collection('sales').doc(docId);
+    const couponCode = args.coupon_code ? args.coupon_code.toUpperCase() : null;
 
-    // 1. Access token doc (lazy activation: 30d clock starts on first /play/t/[token])
-    const tokenRef = await db.collection('access_tokens').add({
-        token,
-        experience_id: args.experience_id,
-        lang: args.lang,
-        email: args.email,
-        max_uses: 20,
-        times_used: 0,
-        status: 'active',
-        source: args.source,
-        expires_at: expiresAt,
-        activated_at: null,
-        ...(args.stripe_session_id ? { stripe_session_id: args.stripe_session_id } : {}),
-        ...(args.bokun_booking_id ? { bokun_booking_id: args.bokun_booking_id } : {}),
-        created_at: nowIso,
+    const { created, ref, token } = await db.runTransaction(async tx => {
+        const existing = await tx.get(db.collection('access_tokens').where(keyName, '==', keyValue).limit(1));
+        if (!existing.empty) {
+            const doc = existing.docs[0];
+            return { created: false, ref: doc.ref, token: doc.data() as AccessToken };
+        }
+        const couponSnap = couponCode
+            ? await tx.get(db.collection('discount_coupons').where('code', '==', couponCode).limit(1))
+            : null;
+
+        const newToken = {
+            token: generateAccessToken(),
+            experience_id: args.experience_id,
+            lang: args.lang,
+            email: args.email,
+            max_uses: 20,
+            times_used: 0,
+            status: 'active' as const,
+            source: args.source,
+            // One year to start; the 30-day clock begins when the walk does.
+            expires_at: new Date(Date.now() + 365 * 86_400_000).toISOString(),
+            activated_at: null,
+            access_email_sent_at: null,
+            [keyName]: keyValue,
+            created_at: nowIso,
+        };
+        tx.create(tokenRef, newToken);
+        tx.create(saleRef, {
+            experience_id: args.experience_id,
+            experience_name: args.experience_name,
+            email: args.email,
+            amount: args.amount ?? 0,
+            currency: args.currency ?? 'usd',
+            coupon_code: couponCode,
+            discount_applied: args.discount_applied ?? 0,
+            [keyName]: keyValue,
+            access_token_id: tokenRef.id,
+            source: args.source,
+            utm_source: args.utm_source ?? null,
+            utm_medium: args.utm_medium ?? null,
+            utm_campaign: args.utm_campaign ?? null,
+            referrer: args.referrer ?? null,
+            created_at: nowIso,
+        });
+        if (couponSnap && !couponSnap.empty) {
+            const coupon = couponSnap.docs[0].data() as DiscountCoupon;
+            const redeemed = (coupon.times_redeemed || 0) + 1;
+            tx.update(couponSnap.docs[0].ref, {
+                times_redeemed: redeemed,
+                ...(redeemed >= coupon.max_redemptions ? { status: 'expired' } : {}),
+            });
+        }
+        return { created: true, ref: tokenRef, token: newToken as unknown as AccessToken };
     });
 
-    // 2. Sales doc with attribution
-    const saleRef = await db.collection('sales').add({
-        experience_id: args.experience_id,
-        experience_name: args.experience_name,
-        email: args.email,
-        amount: args.amount ?? 0,
-        currency: args.currency ?? 'usd',
-        coupon_code: args.coupon_code ? args.coupon_code.toUpperCase() : null,
-        discount_applied: args.discount_applied ?? 0,
-        ...(args.stripe_session_id ? { stripe_session_id: args.stripe_session_id } : {}),
-        ...(args.bokun_booking_id ? { bokun_booking_id: args.bokun_booking_id } : {}),
-        access_token_id: tokenRef.id,
-        source: args.source,
-        utm_source: args.utm_source ?? null,
-        utm_medium: args.utm_medium ?? null,
-        utm_campaign: args.utm_campaign ?? null,
-        referrer: args.referrer ?? null,
-        created_at: nowIso,
-    });
+    // Send the access email once. A retry that arrives later completes an email
+    // that failed the first time (the 2-minute margin avoids racing the first run).
+    const emailPending = token.access_email_sent_at === null
+        && (created || Date.now() - Date.parse(token.created_at) > 120_000);
+    let emailFailed = false;
+    if (token.email && emailPending) {
+        const experience = (await db.collection('experiences').doc(args.experience_id).get()).data();
+        const sent = await sendAccessEmail(token.email, token.token, args.experience_name, args.lang, experience?.starting_point);
+        if (sent) await ref.update({ access_email_sent_at: new Date().toISOString() });
+        emailFailed = !sent;
+    }
 
-    // 3. Mark contact converted (stop nurturing E2/E3/E5/E7)
-    if (args.email) {
-        try {
-            const contacts = await db.collection('contacts')
-                .where('email', '==', args.email.toLowerCase()).get();
-            for (const c of contacts.docs) {
-                await c.ref.update({ converted: true, converted_at: nowIso });
+    if (created) {
+        if (args.email) {
+            try {
+                // Stops the nurturing emails for people who already bought.
+                const contacts = await db.collection('contacts').where('email', '==', args.email.toLowerCase()).get();
+                await Promise.all(contacts.docs.map(c => c.ref.update({ converted: true, converted_at: nowIso })));
+            } catch (err) {
+                console.error('[fulfillment] Failed to mark contact converted:', err);
             }
-        } catch (err) {
-            console.error('[fulfillment] Failed to mark contact converted:', err);
         }
-    }
 
-    // 4. Increment coupon redemption if applicable
-    if (args.coupon_code) {
+        // Server-side Purchase event (Meta CAPI + GA4 MP + PostHog + Firestore log)
         try {
-            const couponsSnap = await db.collection('discount_coupons')
-                .where('code', '==', args.coupon_code.toUpperCase()).get();
-            if (!couponsSnap.empty) {
-                const couponDoc = couponsSnap.docs[0];
-                const couponData = couponDoc.data();
-                const maxRed = couponData.max_redemptions || 999;
-                await couponDoc.ref.update({
-                    times_redeemed: FieldValue.increment(1),
-                });
-                const fresh = await couponDoc.ref.get();
-                const newCount = fresh.data()?.times_redeemed || 0;
-                if (newCount >= maxRed) {
-                    await couponDoc.ref.update({ status: 'expired' });
-                }
-            }
+            await trackServer('Purchase', {
+                event_id: keyValue,
+                value: (args.amount ?? 0) / 100,
+                currency: (args.currency || 'usd').toUpperCase(),
+                content_ids: [args.experience_id],
+                content_name: args.experience_name,
+                email: args.email || undefined,
+                coupon: args.coupon_code || undefined,
+                lang: args.lang,
+                transaction_id: keyValue,
+                client_ip_address: args.client_ip || undefined,
+                client_user_agent: args.client_ua || undefined,
+                fbp: args.fbp || undefined,
+                fbc: args.fbc || undefined,
+            }, 'https://storyhunt.city/start');
         } catch (err) {
-            console.error('[fulfillment] Coupon increment failed:', err);
+            console.error('[fulfillment] trackServer Purchase failed:', err);
         }
+        console.log(`[fulfillment] Sale recorded (${args.source}): ${args.experience_name} → token ${token.token.slice(0, 5)}***`);
     }
 
-    // 5. Send access email
-    if (args.email) {
-        let startingPoint: string | undefined;
-        try {
-            const expDoc = await db.collection('experiences').doc(args.experience_id).get();
-            startingPoint = expDoc.data()?.starting_point;
-        } catch { /* non-critical */ }
-        sendAccessEmail(args.email, token, args.experience_name, args.lang, startingPoint).catch(err =>
-            console.error('[fulfillment] sendAccessEmail failed:', err),
-        );
-    }
-
-    // 6. Server-side Purchase event (Meta CAPI + GA4 MP + PostHog + Firestore log)
-    const eventId = args.stripe_session_id || args.bokun_booking_id || `${args.source}_${tokenRef.id}`;
-    trackServer('Purchase', {
-        event_id: eventId,
-        value: (args.amount ?? 0) / 100,
-        currency: (args.currency || 'usd').toUpperCase(),
-        content_ids: [args.experience_id],
-        content_name: args.experience_name,
-        email: args.email || undefined,
-        coupon: args.coupon_code || undefined,
-        lang: args.lang,
-        transaction_id: eventId,
-        client_ip_address: args.client_ip || undefined,
-        client_user_agent: args.client_ua || undefined,
-        fbp: args.fbp || undefined,
-        fbc: args.fbc || undefined,
-    }, 'https://storyhunt.city/start').catch(err =>
-        console.error('[fulfillment] trackServer Purchase failed:', err),
-    );
-
-    console.log(`[fulfillment] Sale recorded (${args.source}): ${args.experience_name} → ${(args.email || '').replace(/(.{2}).*@/, '$1***@')} → token ${token.slice(0, 5)}***`);
-
-    return { token, access_token_id: tokenRef.id, sale_id: saleRef.id };
+    if (emailFailed) throw new Error(`access email not sent for ${ref.id}`);
+    return { token: token.token, access_token_id: ref.id, created };
 }
 
 // ─── Refund handling ─────────────────────────────────────────────────────────

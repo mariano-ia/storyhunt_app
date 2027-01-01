@@ -242,14 +242,15 @@ export interface AccessToken {
     times_used: number;
     status: 'active' | 'used' | 'expired' | 'refunded';
     expires_at: string;                     // ISO date — initially +365d, becomes +30d on first activation
-    activated_at?: string | null;           // null until user first opens /play/t/[token]
+    activated_at?: string | null;           // null until the customer confirms being in NYC and starts
     stripe_session_id?: string;
     bokun_booking_id?: string;              // Bokun booking ref for OTA-sourced tokens
-    source?: 'direct' | 'bokun_viator' | 'bokun_tripadvisor' | 'bokun_gyg' | 'bokun_direct';
+    source?: 'direct' | 'bokun_viator' | 'bokun_tripadvisor' | 'bokun_gyg' | 'bokun_direct' | 'admin_pass';
     created_at: string;
     used_at?: string;
-    first_used_at?: string;                 // Set on first /api/access/use — drives E6 timing
+    first_used_at?: string;                 // Set together with activated_at — drives E6 timing
     refunded_at?: string;
+    access_email_sent_at?: string | null;   // null until the access email really left
 
     // ─── Nurturing cycle tracking ──────────────────────────────
     review_email_sent?: boolean;    // E6: review + coupon (+24h post-play)
