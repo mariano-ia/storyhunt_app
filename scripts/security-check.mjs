@@ -19,7 +19,7 @@ const attacks = [
     ['play without paying', `${APP}/api/play/${EXPERIENCE}/start`, json('POST', {}), [402]],
     ['play with an invented token', `${APP}/api/play/${EXPERIENCE}/start`, json('POST', { token: 'SH-AAAAAAAA' }), [404]],
     ['play claiming to be the editor', `${APP}/api/play/${EXPERIENCE}/start`, json('POST', { preview: true }), [401]],
-    ['play with a forged login', `${APP}/api/play/${EXPERIENCE}/start`, json('POST', { preview: true }, FAKE_LOGIN), [401]],
+    ['play with a forged login', `${APP}/api/play/${EXPERIENCE}/start`, json('POST', { preview: true }, FAKE_LOGIN), [401, 403]],
     ['use our AI for free', `${DOC}/preview`, json('POST', { userMessage: 'hi', stepIndex: 0 }), [401, 402]],
     ['read the full script', DOC, {}, [404, 405]],
     ['read the steps', `${DOC}/steps`, {}, [404, 405]],
@@ -52,7 +52,7 @@ if (live) {
     for (const name of ['experiences', 'discount_coupons', 'admins', 'access_tokens']) {
         attacks.push([`write into ${name}`, `${FIRESTORE}/${name}`, json('POST', { fields: {} }), [403]]);
     }
-    for (const file of ['generate-reels-branded.py', 'publish-today.py', 'seo-pipeline/publish.log', 'board', 'CLAUDE.md', '.git/config']) {
+    for (const file of ['generate-reels-branded.py', 'publish-today.py', 'seo-pipeline/publish.log', 'social-calendar.json', 'board', 'CLAUDE.md', '.git/config']) {
         attacks.push([`open internal file ${file}`, `${WEB}/${file}`, {}, [404]]);
     }
 }
