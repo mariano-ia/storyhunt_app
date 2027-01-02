@@ -231,8 +231,11 @@ Expected: 404 with `code: "invalid"`. If 500 = 🔴 RED (route or Admin SDK brok
 ```
 curl -s -X POST https://storyhunt-app.vercel.app/api/contacts \
   -H "Content-Type: application/json" \
-  -d '{"email":"qa-test@example.com","source":"qa-skill-smoke"}'
+  -H "Origin: https://storyhunt.city" \
+  -d '{"email":"<a real address of ours>","source":"qa-skill-smoke"}'
 ```
+
+The bot filter refuses requests without `Origin` (403) and domains without a mail server, such as `example.com` or `.test` (400).
 
 Expected: 200 with `{success: true}`. Then verify the row appears in Firestore (next phase). If 500 = 🔴 RED (lead magnet funnel is broken).
 
@@ -283,7 +286,7 @@ Purpose: simulate a real user going through the entire journey and verify EVERY 
 
 ### 4.1 Lead magnet submission
 
-1. POST to `/api/contacts` with `{email: "qa-e2e-${timestamp}@storyhunt-qa.test", source: "qa-e2e-secrets"}`
+1. POST to `/api/contacts` with `{email: "<a real address of ours, with +qa-${timestamp}>", source: "qa-e2e-secrets"}` and an `Origin: https://storyhunt.city` header
 2. Hit `/api/ops/reconcile?days=1` and confirm:
    - The contact exists in `contacts` collection
    - `welcome_sent: true` flag is set

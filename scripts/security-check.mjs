@@ -40,6 +40,8 @@ const attacks = [
     ['send the marketing emails', `${APP}/api/cron/nurturing`, {}, [401]],
     ['fake a Stripe payment', `${APP}/api/stripe/webhook`, json('POST', { type: 'checkout.session.completed' }), [400]],
     ['fake a Bokun booking', `${APP}/api/bokun/webhook?token=wrong`, json('POST', { id: 1 }), [401, 503]],
+    ['sign up from a script', `${APP}/api/contacts`, json('POST', { email: 'bot@storyhunt-check.invalid' }), [403]],
+    ['sign up with an address that can\'t get mail', `${APP}/api/contacts`, json('POST', { email: 'bot@storyhunt-check.invalid' }, { Origin: WEB }), [400]],
     ['buy an unknown experience', `${APP}/api/checkout`, json('POST', { experience_id: 'nope' }), [404]],
     ['use an invented coupon', `${APP}/api/checkout`, json('POST', { experience_id: EXPERIENCE, coupon_code: 'NOPE-NOPE' }), [400, 404]],
     ...['reconcile', 'dump', 'env', 'sessions'].map(name => [`open debug/${name}`, `${APP}/api/debug/${name}`, {}, [404]]),

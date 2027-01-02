@@ -6,11 +6,13 @@ import { escapeHtml } from '@/lib/html';
 import { alertAdmins, sendEmail } from '@/lib/mailer';
 import { limited } from '@/lib/rate-limit';
 import { clientIp, normalizeEmail, readJson } from '@/lib/request';
+import { canReceiveMail, looksLikeBrowser } from '@/lib/signup-filter';
 
 // ─── POST /api/contacts ──────────────────────────────────────────────────────
 // Newsletter signup. Accepts JSON (main.js, landings) and plain HTML forms (the
 // ~500 static pages post straight here). Always answers the same whether the
-// address was new or not, and never writes twice to the same person.
+// address was new or not, and never writes twice to the same person. Bots are
+// turned away before anything is saved or sent (lib/signup-filter).
 
 const CORS_HEADERS = {
     'Access-Control-Allow-Origin': 'https://storyhunt.city',
@@ -20,16 +22,16 @@ const CORS_HEADERS = {
 
 const LANDINGS = ['secrets', 'intercepted', 'voicemail'];
 
-function notifyTeam(email: string) {
-    return alertAdmins(`New StoryHunt Signup: ${email}`, `
-        <div style="font-family: monospace; background: #050505; color: #fff; padding: 40px; border-radius: 8px;">
-            <h2 style="color: #ff0033; margin: 0 0 20px;">NEW_HUNTER_DETECTED</h2>
-            <p style="color: #00d2ff; font-size: 18px; margin: 0 0 10px;">${escapeHtml(email)}</p>
-            <p style="color: #888; font-size: 14px; margin: 0 0 30px;">${new Date().toLocaleString('en-US', { timeZone: 'America/New_York' })}</p>
-            <a href="https://storyhunt-app.vercel.app/dashboard/contacts"
-               style="display: inline-block; background: #ff0033; color: #fff; padding: 12px 24px; text-decoration: none; font-weight: bold; border-radius: 4px;">
-                VIEW_ALL_CONTACTS
-            </a>
+// Says plainly that this is not a login: the previous wording ("New Signup",
+// "NEW_HUNTER_DETECTED") read like a break-in alert.
+function notifyTeam(email: string, source: string) {
+    const when = new Date().toLocaleString('es-AR', { timeZone: 'America/New_York', dateStyle: 'long', timeStyle: 'short' });
+    return alertAdmins(`StoryHunt: ${email} dejó su email en el sitio`, `
+        <div style="font-family:sans-serif;max-width:640px;line-height:1.5">
+            <p><strong>${escapeHtml(email)}</strong> dejó su email en el formulario público de StoryHunt.</p>
+            <p>Es un contacto nuevo para la lista. <strong>No es un ingreso a tu cuenta</strong> y no hace falta que hagas nada.</p>
+            <p style="color:#666">${when} (hora de Nueva York) · Origen: ${escapeHtml(source)}</p>
+            <p><a href="https://storyhunt-app.vercel.app/dashboard/contacts">Ver los contactos</a></p>
         </div>`);
 }
 
@@ -43,6 +45,11 @@ export async function POST(req: NextRequest) {
         NextResponse.json(body, { status, headers: CORS_HEADERS });
 
     try {
+        if (!looksLikeBrowser(req)) {
+            console.warn('[contacts] bot refused: not a browser');
+            return respond(403, { error: 'Please sign up from storyhunt.city' });
+        }
+
         let fields: Record<string, unknown> | null;
         if (isJson) {
             fields = await readJson(req, 4_096);
@@ -54,12 +61,17 @@ export async function POST(req: NextRequest) {
         const source = typeof fields?.source === 'string' && /^[a-z0-9_-]{1,40}$/i.test(fields.source) ? fields.source : 'website';
 
         const ip = clientIp(req);
-        const tooMany = await limited(
-            { name: 'signup_ip', key: ip, max: 10, windowSec: 3_600, durable: true },
-            // Ceiling for the whole site: protects the sending reputation of the domain.
-            { name: 'signup_total', key: 'all', max: 300, windowSec: 86_400, durable: true },
-        );
-        if (tooMany) return respond(429, { error: 'Too many requests. Please try again later.' });
+        const tooMany = () => respond(429, { error: 'Too many requests. Please try again later.' });
+        if (await limited({ name: 'signup_ip', key: ip, max: 10, windowSec: 3_600, durable: true })) return tooMany();
+
+        if (!(await canReceiveMail(email))) {
+            console.warn(`[contacts] refused: no mail server at ${email.split('@')[1]}`);
+            return respond(400, { error: 'That email address cannot receive mail. Please check it.' });
+        }
+
+        // Ceiling for the whole site: protects the sending reputation of the domain.
+        // Counted after the filter, so bots can't use it up.
+        if (await limited({ name: 'signup_total', key: 'all', max: 300, windowSec: 86_400, durable: true })) return tooMany();
 
         // Default to English: NYC market.
         const lang = (req.headers.get('accept-language') || '').toLowerCase().startsWith('es') ? 'es' as const : 'en' as const;
@@ -79,7 +91,7 @@ export async function POST(req: NextRequest) {
                 const { subject, html } = welcomeEmail(lang === 'en');
                 await Promise.allSettled([
                     sendEmail({ to: email, subject, html }),
-                    notifyTeam(email),
+                    notifyTeam(email, source),
                     trackServer('Lead', { email, lang, client_ip_address: ip, client_user_agent: userAgent },
                         `https://storyhunt.city${landing ? `/${landing}` : ''}`),
                 ]);

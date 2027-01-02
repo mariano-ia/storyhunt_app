@@ -135,7 +135,7 @@ Step features:
 /api/sessions/update                → Progreso del player (exige el token dueño de la sesión)
 /api/ops/reconcile                  → Ventas vs. accesos vs. sesiones, sin PII (Bearer CRON_SECRET)
 /api/cron/security-watch            → ÚNICO cron activo: aviso de cambios + backup diario
-/api/contacts                       → Recibe formulario web (JSON y form-urlencoded) + envía welcome email
+/api/contacts                       → Recibe formulario web (JSON y form-urlencoded) + envía welcome email. Filtra bots (lib/signup-filter): exige navegador y un dominio que reciba correo
 /api/cron/publish-instagram         → Vercel Cron: publica posts pendientes en Instagram
 /api/cron/post-experience-email     → Vercel Cron: envía review email + cupón 24h post-experiencia
 /api/cron/nurturing                 → Vercel Cron: nurturing cycle (E2 teaser, E3 social proof, E5 reminder, E7 last call)
